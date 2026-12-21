@@ -1,13 +1,13 @@
 {
   "format_version": 2,
   "header": {
-    "name": "Hollow Midnight Behavior v1.0.8",
+    "name": "Hollow Midnight Behavior v1.0.9",
     "description": "Экспериментальный прототип хоррора",
     "uuid": "8db5884a-54b6-51d4-80f9-1ed7598ec1a3",
     "version": [
       1,
       0,
-      8
+      9
     ],
     "min_engine_version": [
       1,
@@ -22,7 +22,7 @@
       "version": [
         1,
         0,
-        8
+        9
       ]
     },
     {
@@ -33,7 +33,7 @@
       "version": [
         1,
         0,
-        8
+        9
       ]
     }
   ],
@@ -43,7 +43,7 @@
       "version": [
         1,
         0,
-        8
+        9
       ]
     },
     {

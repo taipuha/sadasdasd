@@ -1,13 +1,13 @@
 {
   "format_version": 2,
   "header": {
-    "name": "Hollow Midnight Resources v1.0.8",
+    "name": "Hollow Midnight Resources v1.0.9",
     "description": "Экспериментальный прототип хоррора",
     "uuid": "47289f43-cbb8-5221-b344-589b63fee2ec",
     "version": [
       1,
       0,
-      8
+      9
     ],
     "min_engine_version": [
       1,
@@ -22,7 +22,7 @@
       "version": [
         1,
         0,
-        8
+        9
       ]
     }
   ]
