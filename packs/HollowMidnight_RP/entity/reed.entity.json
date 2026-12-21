@@ -1,0 +1,36 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:reed",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/reed"
+      },
+      "geometry": {
+        "default": "geometry.horror.reed"
+      },
+      "animations": {
+        "idle": "animation.horror.idle",
+        "walk": "animation.horror.walk"
+      },
+      "scripts": {
+        "animate": [
+          "idle",
+          {
+            "walk": "query.modified_move_speed"
+          }
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ],
+      "spawn_egg": {
+        "base_color": "#486945",
+        "overlay_color": "#ded6c6"
+      }
+    }
+  }
+}

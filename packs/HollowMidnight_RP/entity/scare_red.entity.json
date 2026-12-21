@@ -1,0 +1,28 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:scare_red",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/scare_red"
+      },
+      "geometry": {
+        "default": "geometry.horror.scare"
+      },
+      "animations": {
+        "appear": "animation.horror.scare0"
+      },
+      "scripts": {
+        "animate": [
+          "appear"
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ]
+    }
+  }
+}

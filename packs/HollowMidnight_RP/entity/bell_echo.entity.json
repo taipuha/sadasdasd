@@ -1,0 +1,33 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:bell_echo",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/bellkeeper"
+      },
+      "geometry": {
+        "default": "geometry.horror.bellkeeper"
+      },
+      "animations": {
+        "idle": "animation.horror.idle",
+        "walk": "animation.horror.walk"
+      },
+      "scripts": {
+        "scale": "0.5",
+        "animate": [
+          "idle",
+          {
+            "walk": "query.modified_move_speed"
+          }
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ]
+    }
+  }
+}

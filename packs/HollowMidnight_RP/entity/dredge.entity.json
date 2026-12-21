@@ -1,0 +1,36 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:dredge",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/dredge"
+      },
+      "geometry": {
+        "default": "geometry.horror.dredge"
+      },
+      "animations": {
+        "idle": "animation.horror.idle",
+        "walk": "animation.horror.walk"
+      },
+      "scripts": {
+        "animate": [
+          "idle",
+          {
+            "walk": "query.modified_move_speed"
+          }
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ],
+      "spawn_egg": {
+        "base_color": "#3e6261",
+        "overlay_color": "#ded6c6"
+      }
+    }
+  }
+}
