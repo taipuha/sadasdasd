@@ -1,0 +1,9 @@
+{
+  "resource_pack_name": "horror",
+  "texture_name": "atlas.items",
+  "texture_data": {
+    "horror_guide": {
+      "textures": "textures/items/guide"
+    }
+  }
+}

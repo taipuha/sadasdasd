@@ -1,0 +1,57 @@
+{
+  "format_version": "1.8.0",
+  "animations": {
+    "animation.horror.idle": {
+      "loop": true,
+      "bones": {
+        "head": {
+          "rotation": [
+            0,
+            0,
+            "math.sin(query.anim_time * 60) * 3"
+          ]
+        },
+        "balloons": {
+          "rotation": [
+            0,
+            0,
+            "math.sin(query.anim_time * 90) * 5"
+          ]
+        }
+      }
+    },
+    "animation.horror.walk": {
+      "loop": true,
+      "bones": {
+        "leg_l": {
+          "rotation": [
+            "math.cos(query.modified_distance_moved * 38.17) * 35",
+            0,
+            0
+          ]
+        },
+        "leg_r": {
+          "rotation": [
+            "math.cos(query.modified_distance_moved * 38.17) * -35",
+            0,
+            0
+          ]
+        },
+        "arm_l": {
+          "rotation": [
+            "math.cos(query.modified_distance_moved * 38.17) * -25",
+            0,
+            0
+          ]
+        },
+        "arm_r": {
+          "rotation": [
+            "math.cos(query.modified_distance_moved * 38.17) * 25",
+            0,
+            0
+          ]
+        }
+      }
+    }
+  }
+}

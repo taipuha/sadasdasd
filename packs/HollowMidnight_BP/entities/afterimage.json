@@ -1,0 +1,51 @@
+{
+  "format_version": "1.20.80",
+  "minecraft:entity": {
+    "description": {
+      "identifier": "horror:afterimage",
+      "is_spawnable": false,
+      "is_summonable": true
+    },
+    "component_groups": {
+      "horror:expire": {
+        "minecraft:instant_despawn": {}
+      }
+    },
+    "components": {
+      "minecraft:type_family": {
+        "family": [
+          "horror_afterimage"
+        ]
+      },
+      "minecraft:collision_box": {
+        "width": 0.01,
+        "height": 0.01
+      },
+      "minecraft:physics": {
+        "has_gravity": false,
+        "has_collision": false
+      },
+      "minecraft:health": {
+        "value": 1,
+        "max": 1
+      },
+      "minecraft:timer": {
+        "looping": false,
+        "time": 3.5,
+        "time_down_event": {
+          "event": "horror:expire",
+          "target": "self"
+        }
+      }
+    },
+    "events": {
+      "horror:expire": {
+        "add": {
+          "component_groups": [
+            "horror:expire"
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,36 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:seamstress",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/seamstress"
+      },
+      "geometry": {
+        "default": "geometry.horror.seamstress"
+      },
+      "animations": {
+        "idle": "animation.horror.idle",
+        "walk": "animation.horror.walk"
+      },
+      "scripts": {
+        "animate": [
+          "idle",
+          {
+            "walk": "query.modified_move_speed"
+          }
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ],
+      "spawn_egg": {
+        "base_color": "#a49c8c",
+        "overlay_color": "#ded6c6"
+      }
+    }
+  }
+}

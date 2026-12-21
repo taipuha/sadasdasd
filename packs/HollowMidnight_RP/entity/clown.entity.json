@@ -1,0 +1,36 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:clown",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/clown"
+      },
+      "geometry": {
+        "default": "geometry.horror.clown"
+      },
+      "animations": {
+        "idle": "animation.horror.idle",
+        "walk": "animation.horror.walk"
+      },
+      "scripts": {
+        "animate": [
+          "idle",
+          {
+            "walk": "query.modified_move_speed"
+          }
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ],
+      "spawn_egg": {
+        "base_color": "#a52837",
+        "overlay_color": "#ded6c6"
+      }
+    }
+  }
+}

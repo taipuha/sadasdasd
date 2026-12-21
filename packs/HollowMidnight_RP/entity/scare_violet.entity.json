@@ -1,0 +1,28 @@
+{
+  "format_version": "1.10.0",
+  "minecraft:client_entity": {
+    "description": {
+      "identifier": "horror:scare_violet",
+      "materials": {
+        "default": "entity_alphatest"
+      },
+      "textures": {
+        "default": "textures/entity/scare_violet"
+      },
+      "geometry": {
+        "default": "geometry.horror.scare"
+      },
+      "animations": {
+        "appear": "animation.horror.scare2"
+      },
+      "scripts": {
+        "animate": [
+          "appear"
+        ]
+      },
+      "render_controllers": [
+        "controller.render.default"
+      ]
+    }
+  }
+}

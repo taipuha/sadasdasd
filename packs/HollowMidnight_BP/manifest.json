@@ -1,0 +1,58 @@
+{
+  "format_version": 2,
+  "header": {
+    "name": "Полночь под холстом • Поведение",
+    "description": "Экспериментальный прототип хоррора",
+    "uuid": "8db5884a-54b6-51d4-80f9-1ed7598ec1a3",
+    "version": [
+      1,
+      0,
+      6
+    ],
+    "min_engine_version": [
+      1,
+      26,
+      70
+    ]
+  },
+  "modules": [
+    {
+      "type": "data",
+      "uuid": "d9599576-8391-5644-b8f1-eab71c02f2ca",
+      "version": [
+        1,
+        0,
+        6
+      ]
+    },
+    {
+      "type": "script",
+      "language": "javascript",
+      "entry": "scripts/main.js",
+      "uuid": "7c28c963-0349-54c4-9f24-53ba0a043501",
+      "version": [
+        1,
+        0,
+        6
+      ]
+    }
+  ],
+  "dependencies": [
+    {
+      "uuid": "47289f43-cbb8-5221-b344-589b63fee2ec",
+      "version": [
+        1,
+        0,
+        6
+      ]
+    },
+    {
+      "module_name": "@minecraft/server",
+      "version": "2.0.0"
+    },
+    {
+      "module_name": "@minecraft/server-ui",
+      "version": "2.0.0"
+    }
+  ]
+}

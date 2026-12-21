@@ -1,0 +1,19 @@
+{
+  "format_version": "1.21.90",
+  "minecraft:item": {
+    "description": {
+      "identifier": "horror:field_guide",
+      "menu_category": {
+        "category": "items"
+      }
+    },
+    "components": {
+      "minecraft:icon": "horror_guide",
+      "minecraft:display_name": {
+        "value": "Полевой справочник"
+      },
+      "minecraft:max_stack_size": 1,
+      "horror:open_guide": {}
+    }
+  }
+}
