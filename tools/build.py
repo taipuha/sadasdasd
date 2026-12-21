@@ -9,7 +9,7 @@ BP=ROOT/'packs/HollowMidnight_BP'; RP=ROOT/'packs/HollowMidnight_RP'
 def save(root,path,obj):
  p=root/path;p.parent.mkdir(parents=True,exist_ok=True);p.write_text(json.dumps(obj,ensure_ascii=False,indent=2)+'\n',encoding='utf-8')
 def ident(s): return str(uuid.uuid5(uuid.NAMESPACE_URL,'hollow-midnight/'+s))
-ver=[1,0,6]
+ver=[1,0,7]
 bp_id=ident('bp');rp_id=ident('rp')
 save(BP,'manifest.json',{'format_version':2,'header':{'name':'Полночь под холстом • Поведение','description':'Экспериментальный прототип хоррора','uuid':bp_id,'version':ver,'min_engine_version':[1,26,70]},'modules':[{'type':'data','uuid':ident('bpdata'),'version':ver},{'type':'script','language':'javascript','entry':'scripts/main.js','uuid':ident('script'),'version':ver}],'dependencies':[{'uuid':rp_id,'version':ver},{'module_name':'@minecraft/server','version':'2.0.0'},{'module_name':'@minecraft/server-ui','version':'2.0.0'}]})
 save(RP,'manifest.json',{'format_version':2,'header':{'name':'Полночь под холстом • Ресурсы','description':'Экспериментальный прототип хоррора','uuid':rp_id,'version':ver,'min_engine_version':[1,26,70]},'modules':[{'type':'resources','uuid':ident('resources'),'version':ver}]})
@@ -29,8 +29,42 @@ for idx,(name,title,desc,col) in enumerate(chars):
  elif name=='moth':bones[0]['cubes'] += [cube([-16,15,2],[12,13,2]),cube([4,15,2],[12,13,2]),cube([-13,8,2],[9,7,2]),cube([4,8,2],[9,7,2])]
  elif name=='dredge':bones[0]['cubes'] += [cube([-9,12,-3],[18,6,8]),cube([-8,18,0],[2,6,2]),cube([-3,18,0],[2,8,2]),cube([3,18,0],[2,6,2])]
  else:bones[1]['cubes'] += [cube([-4,30,0],[1,9,1]),cube([0,30,0],[1,12,1]),cube([3,30,0],[1,9,1])];bones[2]['cubes'][0]['size'][1]=17;bones[3]['cubes'][0]['size'][1]=17
+ # Extra silhouettes: torn jaws, spines, claws and ribs, modelled as actual cubes.
+ bones[1]['cubes'] += [cube([-4,21,-5],[3,2,2]),cube([1,20,-5],[3,3,2]),cube([-3,19,-5],[1,2,1]),cube([2,18,-5],[1,3,1])]
+ if name=='clown':
+  bones[0]['cubes'] += [cube([-5,14,-4],[2,7,2]),cube([3,13,-4],[2,8,2])]
+  bones[2]['cubes'] += [cube([5,8,-3],[1,4,2]),cube([7,7,-3],[1,5,2])]
+ elif name=='bellkeeper':
+  bones[0]['cubes'] += [cube([-6,25,1],[2,5,4]),cube([4,24,1],[2,6,4]),cube([-4,12,-4],[1,8,2]),cube([3,12,-4],[1,8,2])]
+ elif name=='reed':
+  bones[0]['cubes'] += [cube([-5,16,-3],[1,11,1]),cube([4,15,-3],[1,12,1]),cube([-2,19,-4],[1,5,2])]
+  bones[2]['cubes'] += [cube([5,6,-2],[1,5,1]),cube([7,7,-2],[1,4,1])]
+  bones[3]['cubes'] += [cube([-8,6,-2],[1,5,1]),cube([-6,7,-2],[1,4,1])]
+ elif name=='moth':
+  bones[0]['cubes'] += [cube([-18,23,2],[5,7,2]),cube([13,23,2],[5,7,2]),cube([-15,6,2],[4,5,2]),cube([11,6,2],[4,5,2])]
+  bones[1]['cubes'] += [cube([-4,29,0],[1,7,1]),cube([3,29,0],[1,7,1])]
+ elif name=='dredge':
+  bones[0]['cubes'] += [cube([-8,18,-4],[2,5,2]),cube([-4,18,-4],[2,7,2]),cube([1,18,-4],[2,6,2]),cube([5,18,-4],[2,4,2])]
+  bones[2]['cubes'] += [cube([7,8,-3],[3,3,2])];bones[3]['cubes'] += [cube([-10,8,-3],[3,3,2])]
+ else:
+  bones[0]['cubes'] += [cube([-3,15,-4],[1,6,2]),cube([2,15,-4],[1,6,2])]
+  bones[2]['cubes'] += [cube([5,5,-2],[1,7,1]),cube([7,6,-2],[1,6,1])]
+  bones[3]['cubes'] += [cube([-8,5,-2],[1,7,1]),cube([-6,6,-2],[1,6,1])]
  save(RP,f'models/entity/{name}.geo.json',{'format_version':'1.12.0','minecraft:geometry':[{'description':{'identifier':f'geometry.horror.{name}','texture_width':64,'texture_height':64,'visible_bounds_width':4,'visible_bounds_height':4,'visible_bounds_offset':[0,1.5,0]},'bones':bones}]})
- im=Image.new('RGBA',(64,64),col+(255,));d=ImageDraw.Draw(im);d.rectangle([0,16,31,31],fill=tuple(min(255,c+35) for c in col)+(255,));d.rectangle([8,20,15,27],fill=(235,222,204,255));d.rectangle([16,20,23,27],fill=(235,222,204,255));d.rectangle([10,22,12,25],fill=(15,10,15,255));d.rectangle([19,22,21,25],fill=(15,10,15,255));d.rectangle([10,29,22,30],fill=(22,8,12,255))
+ # Dark, mottled skin with asymmetric eyes; details use the cube head's actual UV faces.
+ rng=random.Random(350+idx); base=tuple(max(8,int(c*.48)) for c in col)
+ im=Image.new('RGBA',(64,64));pix=im.load()
+ for yy in range(64):
+  for xx in range(64):
+   n=rng.randint(-16,16); pix[xx,yy]=tuple(max(0,min(255,c+n)) for c in base)+(255,)
+ d=ImageDraw.Draw(im)
+ for x in (8,24):
+  d.rectangle((x,24,x+7,31),fill=(62,57,52,255))
+  d.rectangle((x+1,25,x+2,27),fill=(8,7,9,255));d.rectangle((x+5,25,x+6,27),fill=(8,7,9,255))
+  d.point((x+2,26),fill=(183,40,38,255));d.point((x+5,25),fill=(153,39,35,255))
+  d.line((x+1,29,x+6,30),fill=(10,7,8,255),width=2)
+  for k in (2,4,6):d.point((x+k,29),fill=(174,159,133,255))
+  d.point((x+3,24),fill=(22,16,17,255))
  p=RP/f'textures/entity/{name}.png';p.parent.mkdir(parents=True,exist_ok=True);im.save(p)
  # Original illustrative icon inspired by the cube geometry; not the entity texture.
  im=Image.new('RGBA',(128,128),(18,18,25,255));d=ImageDraw.Draw(im);d.rectangle((48,64,80,112),fill=col);d.rectangle((43,24,85,65),fill=tuple(min(255,x+35) for x in col));d.rectangle((49,37,57,44),fill='white');d.rectangle((71,37,79,44),fill='white');d.rectangle((52,39,55,44),fill='black');d.rectangle((74,39,77,44),fill='black');d.line((53,55,75,55),fill='black',width=3)
@@ -55,6 +89,15 @@ for idx,(name,title,desc,col) in enumerate(chars):
  save(BP,f'entities/{name}.json',{'format_version':'1.20.80','minecraft:entity':{'description':{'identifier':f'horror:{name}','is_spawnable':True,'is_summonable':True,'is_experimental':False},'components':components}})
  client={'identifier':f'horror:{name}','materials':{'default':'entity_alphatest'},'textures':{'default':f'textures/entity/{name}'},'geometry':{'default':f'geometry.horror.{name}'},'animations':{'idle':'animation.horror.idle','walk':'animation.horror.walk'},'scripts':{'animate':['idle',{'walk':'query.modified_move_speed'}]},'render_controllers':['controller.render.default'],'spawn_egg':{'base_color':'#%02x%02x%02x'%col,'overlay_color':'#ded6c6'}}
  save(RP,f'entity/{name}.entity.json',{'format_version':'1.10.0','minecraft:client_entity':{'description':client}})
+# Bedrock spawn egg and entity names for both common interface languages.
+text_dir=RP/'texts';text_dir.mkdir(parents=True,exist_ok=True)
+save(RP,'texts/languages.json',['en_US','ru_RU'])
+for locale in ['en_US','ru_RU']:
+ lines=[]
+ for name,title,desc,col in chars:
+  label=title if locale=='ru_RU' else {'clown':'The Knotted Clown','bellkeeper':'Bellkeeper','reed':'Reed Stalker','moth':'Ash Moth','dredge':'Dredge','seamstress':'Seamstress'}[name]
+  lines += [f'entity.horror:{name}.name={label}',f'item.spawn_egg.entity.horror:{name}.name={label}']
+ (text_dir/f'{locale}.lang').write_text('\n'.join(lines)+'\n',encoding='utf8')
 save(RP,'animations/mobs.animation.json',{'format_version':'1.8.0','animations':{'animation.horror.idle':{'loop':True,'bones':{'head':{'rotation':[0,0,'math.sin(query.anim_time * 60) * 3']},'balloons':{'rotation':[0,0,'math.sin(query.anim_time * 90) * 5']}}},'animation.horror.walk':{'loop':True,'bones':{'leg_l':{'rotation':['math.cos(query.modified_distance_moved * 38.17) * 35',0,0]},'leg_r':{'rotation':['math.cos(query.modified_distance_moved * 38.17) * -35',0,0]},'arm_l':{'rotation':['math.cos(query.modified_distance_moved * 38.17) * -25',0,0]},'arm_r':{'rotation':['math.cos(query.modified_distance_moved * 38.17) * 25',0,0]}}}}})
 # Six technical variants of a single face, not main characters.
 colors=[('red',(189,34,45)),('blue',(40,87,201)),('yellow',(216,180,30)),('green',(45,155,66)),('white',(217,216,203)),('violet',(84,35,112))]
@@ -66,7 +109,7 @@ save(RP,'animations/scare.animation.json',{'format_version':'1.8.0','animations'
 for i,(color,rgb) in enumerate(colors):
  name='scare_'+color
  if name == 'reed': components['minecraft:is_hidden_when_invisible'] = {}
- save(BP,f'entities/{name}.json',{'format_version':'1.20.80','minecraft:entity':{'description':{'identifier':f'horror:{name}','is_spawnable':False,'is_summonable':True},'components':{'minecraft:type_family':{'family':['horror_scare']},'minecraft:collision_box':{'width':0.01,'height':0.01},'minecraft:physics':{'has_gravity':False,'has_collision':False},'minecraft:health':{'value':1,'max':1}}}})
+ save(BP,f'entities/{name}.json',{'format_version':'1.20.80','minecraft:entity':{'description':{'identifier':f'horror:{name}','is_spawnable':False,'is_summonable':True},'components':{'minecraft:type_family':{'family':['horror_scare']},'minecraft:collision_box':{'width':0.8,'height':1.0},'minecraft:physics':{'has_gravity':False,'has_collision':False},'minecraft:health':{'value':1,'max':1}}}})
  save(RP,f'entity/{name}.entity.json',{'format_version':'1.10.0','minecraft:client_entity':{'description':{'identifier':f'horror:{name}','materials':{'default':'entity_alphatest'},'textures':{'default':f'textures/entity/{name}'},'geometry':{'default':'geometry.horror.scare'},'animations':{'appear':f'animation.horror.scare{i%3}'},'scripts':{'animate':['appear']},'render_controllers':['controller.render.default']}}})
  im=Image.new('RGBA',(64,64),rgb+(255,));d=ImageDraw.Draw(im);d.rectangle((6,6,29,9),fill='white');d.rectangle((9,6,12,9),fill='black');d.rectangle((20,6,23,9),fill='black');d.rectangle((10,11,25,13),fill='black');p=RP/f'textures/entity/{name}.png';im.save(p)
 # Original procedurally synthesized sounds; noise bursts with three distinct envelopes.
@@ -100,7 +143,7 @@ im=Image.new('RGBA',(8,8),(0,0,0,0)); d=ImageDraw.Draw(im); d.ellipse((1,1,6,6),
 save(RP,'particles/ash_motes.json',{'format_version':'1.10.0','particle_effect':{'description':{'identifier':'horror:ash_motes','basic_render_parameters':{'material':'particles_alpha','texture':'textures/particle/ash'}},'components':{'minecraft:emitter_rate_instant':{'num_particles':12},'minecraft:emitter_lifetime_once':{'active_time':0.1},'minecraft:emitter_shape_sphere':{'radius':1.2,'direction':[0,1,0]},'minecraft:particle_initial_speed':0.1,'minecraft:particle_lifetime_expression':{'max_lifetime':2},'minecraft:particle_appearance_billboard':{'size':[0.1,0.1],'facing_camera_mode':'lookat_xyz','uv':{'texture_width':8,'texture_height':8,'uv':[0,0],'uv_size':[8,8]}}}}})
 # Technical scare faces must clean themselves up even if the world is reloaded.
 for color,_ in colors:
- p=BP/f'entities/scare_{color}.json';data=json.loads(p.read_text());ent=data['minecraft:entity'];ent['component_groups']={'horror:expire':{'minecraft:instant_despawn':{}}};ent['components']['minecraft:timer']={'looping':False,'time':1,'time_down_event':{'event':'horror:expire','target':'self'}};ent['events']={'horror:expire':{'add':{'component_groups':['horror:expire']}}};save(BP,f'entities/scare_{color}.json',data)
+ p=BP/f'entities/scare_{color}.json';data=json.loads(p.read_text());ent=data['minecraft:entity'];ent['component_groups']={'horror:expire':{'minecraft:instant_despawn':{}}};ent['components']['minecraft:timer']={'looping':False,'time':2.5,'time_down_event':{'event':'horror:expire','target':'self'}};ent['events']={'horror:expire':{'add':{'component_groups':['horror:expire']}}};save(BP,f'entities/scare_{color}.json',data)
 print('Generated ambience, particles, auxiliary afterimage and cleanup timers.')
 # Bellkeeper's temporary subordinate. It reuses the master's silhouette and
 # has its own timed despawn; it is not one of the six main characters.

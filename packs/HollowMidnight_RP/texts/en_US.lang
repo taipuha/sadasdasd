@@ -1,0 +1,12 @@
+entity.horror:clown.name=The Knotted Clown
+item.spawn_egg.entity.horror:clown.name=The Knotted Clown
+entity.horror:bellkeeper.name=Bellkeeper
+item.spawn_egg.entity.horror:bellkeeper.name=Bellkeeper
+entity.horror:reed.name=Reed Stalker
+item.spawn_egg.entity.horror:reed.name=Reed Stalker
+entity.horror:moth.name=Ash Moth
+item.spawn_egg.entity.horror:moth.name=Ash Moth
+entity.horror:dredge.name=Dredge
+item.spawn_egg.entity.horror:dredge.name=Dredge
+entity.horror:seamstress.name=Seamstress
+item.spawn_egg.entity.horror:seamstress.name=Seamstress

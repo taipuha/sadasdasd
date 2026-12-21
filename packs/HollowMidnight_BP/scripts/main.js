@@ -48,7 +48,7 @@ function scare(p, testing = false) {
     const index = chooseDifferent(colors.length, last);
     const entity = p.dimension.spawnEntity(`horror:scare_${colors[index]}`, at);
     // Schedule cleanup immediately even if teleport or sound subsequently fails.
-    system.runTimeout(() => { try { if (entity.isValid) entity.remove(); } catch {} }, 12);
+    system.runTimeout(() => { try { if (entity.isValid) entity.remove(); } catch {} }, 40);
     entity.teleport(at, { facingLocation: eye });
     p.setDynamicProperty('horror:last_color', index);
     const quiet = !!p.getDynamicProperty('horror:quiet');

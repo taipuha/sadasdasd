@@ -1,0 +1,12 @@
+entity.horror:clown.name=Клоун Узел
+item.spawn_egg.entity.horror:clown.name=Клоун Узел
+entity.horror:bellkeeper.name=Звонарь
+item.spawn_egg.entity.horror:bellkeeper.name=Звонарь
+entity.horror:reed.name=Камышник
+item.spawn_egg.entity.horror:reed.name=Камышник
+entity.horror:moth.name=Пепельная моль
+item.spawn_egg.entity.horror:moth.name=Пепельная моль
+entity.horror:dredge.name=Ильник
+item.spawn_egg.entity.horror:dredge.name=Ильник
+entity.horror:seamstress.name=Швея
+item.spawn_egg.entity.horror:seamstress.name=Швея
