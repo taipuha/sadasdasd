@@ -83,15 +83,26 @@ __requirements__ = []
 # Lines in main.py that only exist for the modular layout.
 _DROP_PATTERNS = [
     re.compile(r"^sys\.path\.insert\(.*$"),  # sibling-import bootstrap
-    re.compile(r"^# Sibling modules live.*$"),
+    re.compile(r"^# Sibling modules.*$"),
 ]
 
 
 def _clean_module(path: Path) -> str:
     lines = []
     skipping_parenthesised_import = False
+    skipping_file_guard_block = False
     for line in path.read_text(encoding="utf-8").splitlines():
         stripped = line.strip()
+        if skipping_file_guard_block:
+            # Drop the whole `if "__file__" in globals():` fallback block
+            # (unneeded once modules are concatenated).
+            if stripped and not line.startswith((" ", "\t")):
+                skipping_file_guard_block = False
+            else:
+                continue
+        if stripped == 'if "__file__" in globals():':
+            skipping_file_guard_block = True
+            continue
         if skipping_parenthesised_import:
             if ")" in stripped:
                 skipping_parenthesised_import = False

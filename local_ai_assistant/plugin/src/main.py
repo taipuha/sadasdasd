@@ -19,8 +19,16 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
-# Sibling modules live next to this file inside the extracted plugin dir.
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Sibling modules are resolved by the Elyx importer itself (its isolated
+# namespace, see docs/elyx/modules-and-imports), so no sys.path surgery is
+# needed. The guarded fallback below only helps plain-Python loading; the
+# Elyx importer execs modules WITHOUT defining __file__, so never touch it
+# unguarded (that caused NameError on install).
+if "__file__" in globals():
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
 
 from base_plugin import BasePlugin, HookResult, MenuItemData, MenuItemType
 from ui.settings import Divider, EditText, Header, Input, Selector, Switch, Text
@@ -788,8 +796,15 @@ class LocalAiAssistantPlugin(BasePlugin):
                         continue
         except Exception:
             pass
+        # Filesystem fallback: only when __file__ exists (the Elyx
+        # importer does not define it — assets lookup above covers that).
+        if "__file__" not in globals():
+            return None
         abi = detect_device().abi
-        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "res")
+        try:
+            base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "res")
+        except Exception:
+            return None
         for candidate in (f"libllama-{abi}.so", "libllama.so"):
             path = os.path.normpath(os.path.join(base, candidate))
             if os.path.isfile(path):
