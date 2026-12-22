@@ -36,45 +36,90 @@ from client_utils import PLUGINS_QUEUE, run_on_queue, send_request, send_text
 from file_utils import delete_file, ensure_dir_exists, get_plugins_dir
 from ui.bulletin import BulletinHelper
 
-from assistant import (
-    ContactMode,
-    DedupGuard,
-    Decision,
-    GlobalSettings,
-    IncomingMessage,
-    RateLimiter,
-    SensitiveDetector,
-    decide,
-    final_action,
-    record_auto_send,
-)
-from history import (
-    HistoryMessage,
-    LocalChatCache,
-    build_input_peer,
-    fetch_history,
-    parse_history_response,
-    peer_to_dialog_id,
-)
-from llama_engine import EngineUnavailable, GenerationError, LlamaEngine
-from model_catalog import (
-    CATALOG,
-    CATALOG_BY_ID,
-    ModelInfo,
-    ModelManager,
-    detect_device,
-    download_file,
-    verify_file,
-)
-from storage import JsonStore
-from style import (
-    AnalysisReport,
-    StyleProfile,
-    analyze_messages,
-    build_system_prompt,
-    build_user_prompt,
-    merge_profiles,
-)
+# Sibling modules: the Elyx importer loads this file as a package submodule
+# (ElyxPlugins.<id>.plugin.src.main), where plain `from assistant import ...`
+# fails with ModuleNotFoundError — relative imports are required there.
+# The flat fallback covers plain-Python loading (dev-server, tests).
+try:
+    from .assistant import (
+        ContactMode,
+        DedupGuard,
+        Decision,
+        GlobalSettings,
+        IncomingMessage,
+        RateLimiter,
+        SensitiveDetector,
+        decide,
+        final_action,
+        record_auto_send,
+    )
+    from .history import (
+        HistoryMessage,
+        LocalChatCache,
+        build_input_peer,
+        fetch_history,
+        parse_history_response,
+        peer_to_dialog_id,
+    )
+    from .llama_engine import EngineUnavailable, GenerationError, LlamaEngine
+    from .model_catalog import (
+        CATALOG,
+        CATALOG_BY_ID,
+        ModelInfo,
+        ModelManager,
+        detect_device,
+        download_file,
+        verify_file,
+    )
+    from .storage import JsonStore
+    from .style import (
+        AnalysisReport,
+        StyleProfile,
+        analyze_messages,
+        build_system_prompt,
+        build_user_prompt,
+        merge_profiles,
+    )
+except ImportError:  # pragma: no cover - non-Elyx loading path
+    from assistant import (
+        ContactMode,
+        DedupGuard,
+        Decision,
+        GlobalSettings,
+        IncomingMessage,
+        RateLimiter,
+        SensitiveDetector,
+        decide,
+        final_action,
+        record_auto_send,
+    )
+    from history import (
+        HistoryMessage,
+        LocalChatCache,
+        build_input_peer,
+        fetch_history,
+        parse_history_response,
+        peer_to_dialog_id,
+    )
+    from llama_engine import EngineUnavailable, GenerationError, LlamaEngine
+    from model_catalog import (
+        CATALOG,
+        CATALOG_BY_ID,
+        ModelInfo,
+        ModelManager,
+        detect_device,
+        download_file,
+        verify_file,
+    )
+    from storage import JsonStore
+    from style import (
+        AnalysisReport,
+        StyleProfile,
+        analyze_messages,
+        build_system_prompt,
+        build_user_prompt,
+        merge_profiles,
+    )
 
 # Telegram Java classes are imported lazily inside helper methods so the
 # module stays importable (and the plugin degrades gracefully) if a future

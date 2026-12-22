@@ -1877,7 +1877,9 @@ from client_utils import PLUGINS_QUEUE, run_on_queue, send_request, send_text
 from file_utils import delete_file, ensure_dir_exists, get_plugins_dir
 from ui.bulletin import BulletinHelper
 
-
+# (ElyxPlugins.<id>.plugin.src.main), where plain `from assistant import ...`
+# fails with ModuleNotFoundError — relative imports are required there.
+# The flat fallback covers plain-Python loading (dev-server, tests).
 # Telegram Java classes are imported lazily inside helper methods so the
 # module stays importable (and the plugin degrades gracefully) if a future
 # app build renames them. History fetch is then simply unavailable.

@@ -36,8 +36,10 @@ MODULE_ORDER = [
 ]
 
 # Imports that only make sense between separate files; dropped in one file.
+# Matches both flat (`from assistant import ...`) and relative
+# (`from .assistant import ...`) forms.
 _LOCAL_IMPORT_RE = re.compile(
-    r"^(from|import)\s+(assistant|style|llama_engine|model_catalog|history|storage)\b"
+    r"^(?:from|import)\s+\.? ?(assistant|style|llama_engine|model_catalog|history|storage)\b"
 )
 
 _HEADER = '''\
@@ -87,6 +89,42 @@ _DROP_PATTERNS = [
 ]
 
 
+def _drop_import_try_blocks(text: str) -> str:
+    """Remove a top-level try/except whose bodies hold only local imports.
+
+    main.py wraps sibling imports in try/except (relative vs flat). Once
+    concatenated, both branches are dead code; leaving an empty try body
+    is a SyntaxError, so drop the whole construct.
+    """
+    out: list[str] = []
+    lines = text.splitlines()
+    i = 0
+    while i < len(lines):
+        if lines[i] == "try:":
+            # Find matching except at column 0; check bodies are only
+            # local imports / blanks.
+            j = i + 1
+            body_ok = True
+            while j < len(lines) and not lines[j].startswith("except "):
+                if lines[j].strip() and not _LOCAL_IMPORT_RE.match(lines[j].strip()):
+                    body_ok = False
+                    break
+                j += 1
+            if body_ok and j < len(lines):
+                k = j + 1
+                while k < len(lines) and (not lines[k].strip() or lines[k].startswith((" ", "\t"))):
+                    if lines[k].strip() and not _LOCAL_IMPORT_RE.match(lines[k].strip()):
+                        body_ok = False
+                        break
+                    k += 1
+                if body_ok:
+                    i = k
+                    continue
+        out.append(lines[i])
+        i += 1
+    return "\n".join(out).rstrip() + "\n"
+
+
 def _clean_module(path: Path) -> str:
     lines = []
     skipping_parenthesised_import = False
@@ -116,7 +154,7 @@ def _clean_module(path: Path) -> str:
         if any(pattern.match(stripped) for pattern in _DROP_PATTERNS):
             continue
         lines.append(line)
-    return "\n".join(lines).rstrip() + "\n"
+    return _drop_import_try_blocks("\n".join(lines).rstrip() + "\n")
 
 
 def build() -> Path:
