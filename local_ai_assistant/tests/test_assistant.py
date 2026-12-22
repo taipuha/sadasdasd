@@ -42,8 +42,15 @@ def run(msg, settings, mode, env, **kw):
 
 
 class TestModes:
+    def test_from_value_always_returns_enum(self):
+        # Regression: the Enum class-body default used to be the raw string.
+        assert ContactMode.from_value(None) is ContactMode.DISABLED
+        assert ContactMode.from_value("bogus") is ContactMode.DISABLED
+        assert ContactMode.from_value("AUTO") is ContactMode.AUTO
+        assert ContactMode.from_value(ContactMode.DRAFT) is ContactMode.DRAFT
+
     def test_disabled_by_default(self, env):
-        d = run(make_msg(), make_settings(), ContactMode.DISABLED, env)
+        d = run(make_msg(), make_settings(), ContactMode.from_value(None), env)
         assert d.action == "ignore"
 
     def test_draft_mode_never_sends(self, env):

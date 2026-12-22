@@ -69,6 +69,7 @@ try:
         ModelManager,
         detect_device,
         download_file,
+        resolve_effective_model_id,
         verify_file,
     )
     from .storage import JsonStore
@@ -109,6 +110,7 @@ except ImportError:  # pragma: no cover - non-Elyx loading path
         ModelManager,
         detect_device,
         download_file,
+        resolve_effective_model_id,
         verify_file,
     )
     from storage import JsonStore
@@ -157,6 +159,8 @@ class LocalAiAssistantPlugin(BasePlugin):
         self._limiter = RateLimiter()
         self._cache = LocalChatCache()
         self._engine: Optional[LlamaEngine] = None
+        self._loaded_model_id: Optional[str] = None
+        self._engine_lock = threading.RLock()
         self._download_cancel = threading.Event()
         self._init_stores()
 
@@ -197,6 +201,7 @@ class LocalAiAssistantPlugin(BasePlugin):
                 self._engine.unload()
             except Exception:
                 pass
+            self._loaded_model_id = None
             self._engine = None
         self._download_cancel.set()
 
@@ -325,6 +330,22 @@ class LocalAiAssistantPlugin(BasePlugin):
         except Exception:
             self.logger.exception("Assistant failed for incoming message")
 
+    def _effective_model(self, dialog_id: int) -> Optional[ModelInfo]:
+        """Per-contact model if installed, else the global selection."""
+        if self._model_manager is None:
+            return None
+        contact_model_id = None
+        if self._contacts_store is not None:
+            entry = self._contacts_store.get(str(dialog_id), None)
+            if isinstance(entry, dict):
+                contact_model_id = entry.get("model_id")
+        model_id = resolve_effective_model_id(
+            contact_model_id,
+            self._model_manager.selected_model_id,
+            {m.id for m in self._model_manager.installed()},
+        )
+        return CATALOG_BY_ID.get(model_id) if model_id else None
+
     def _generate_and_act(
         self,
         account: int,
@@ -332,17 +353,19 @@ class LocalAiAssistantPlugin(BasePlugin):
         decision: Decision,
         context: List[HistoryMessage],
     ) -> None:
-        if self._engine is None or not self._engine.is_loaded:
-            # No engine: keep a manual draft placeholder so the user sees
-            # that something arrived, but never send anything automatically.
+        model = self._effective_model(incoming.dialog_id)
+        if model is None:
+            # No model selected/installed: never send automatically.
             if decision.action == "auto_send":
                 self._save_draft(incoming, "", "engine_unavailable")
                 BulletinHelper.show_info(
-                    "ИИ: модель не загружена — сообщение сохранено как черновик.")
+                    "ИИ: модель не выбрана — сообщение сохранено как черновик.")
             return
         try:
-            prompt = self._build_prompt(incoming, context)
-            generated = self._engine.generate(prompt, max_tokens=200)
+            with self._engine_lock:
+                self._ensure_engine_loaded(model)
+                prompt = self._build_prompt(incoming, context)
+                generated = self._engine.generate(prompt, max_tokens=200)
         except Exception:
             self.logger.exception("Local generation failed")
             return
@@ -750,9 +773,15 @@ class LocalAiAssistantPlugin(BasePlugin):
             if not isinstance(entry, dict):
                 continue
             mode = ContactMode.from_value(entry.get("mode"))
+            try:
+                effective = self._effective_model(int(dialog_id))
+            except Exception:
+                effective = None
+            model_note = f" · модель: {effective.name}" if effective else " · модель: не выбрана"
             items.append(Text(
                 text=f"Чат {dialog_id}",
-                subtext=f"Режим: {mode.value}" + (" · особые указания" if entry.get("custom_instructions") else ""),
+                subtext=f"Режим: {mode.value}{model_note}"
+                        + (" · особые указания" if entry.get("custom_instructions") else ""),
                 create_sub_fragment=self._contact_page_factory(int(dialog_id)),
             ))
         return items
@@ -765,7 +794,16 @@ class LocalAiAssistantPlugin(BasePlugin):
                 if isinstance(stored, dict):
                     entry = stored
             mode = ContactMode.from_value(entry.get("mode"))
-            return [
+            installed = self._model_manager.installed() if self._model_manager else []
+            model_items = ["Как глобально"] + [m.name for m in installed]
+            current_model_id = entry.get("model_id")
+            model_default = 0
+            if current_model_id:
+                for idx, candidate in enumerate(installed, start=1):
+                    if candidate.id == current_model_id:
+                        model_default = idx
+                        break
+            rows: List[Any] = [
                 Header(text=f"Чат {dialog_id}"),
                 Selector(
                     key=f"contact_mode_{dialog_id}",
@@ -774,18 +812,31 @@ class LocalAiAssistantPlugin(BasePlugin):
                     default=_INDEX_BY_MODE[mode],
                     on_change=lambda idx, did=dialog_id: self._on_contact_mode(did, idx),
                 ),
+                Selector(
+                    key=f"contact_model_{dialog_id}",
+                    text="Модель для этого контакта",
+                    items=model_items,
+                    default=model_default,
+                    on_change=lambda idx, did=dialog_id: self._on_contact_model(did, idx),
+                ),
                 Input(
                     key=f"contact_override_{dialog_id}",
                     text="Особые указания для этого контакта",
                     default=entry.get("custom_instructions", ""),
                     on_change=lambda value, did=dialog_id: self._on_contact_override(did, value),
                 ),
-                Text(
-                    text="Удалить настройки контакта (вернуть «Выключено»)",
-                    red=True,
-                    on_click=lambda _ctx, did=dialog_id: self._remove_contact(did),
-                ),
             ]
+            effective = self._effective_model(dialog_id)
+            rows.append(Text(
+                text=f"Сейчас для этого контакта: {effective.name if effective else 'модель не выбрана'}",
+                subtext="Если выбрано «Как глобально», используется общая модель из раздела «Модель».",
+            ))
+            rows.append(Text(
+                text="Удалить настройки контакта (вернуть «Выключено»)",
+                red=True,
+                on_click=lambda _ctx, did=dialog_id: self._remove_contact(did),
+            ))
+            return rows
         return _create
 
     def _on_contact_mode(self, dialog_id: int, index: int) -> None:
@@ -801,6 +852,19 @@ class LocalAiAssistantPlugin(BasePlugin):
                 "⚠️ Автоответ включён для этого контакта: ИИ будет отправлять "
                 "сообщения автоматически. Автоответ можно быстро отключить "
                 "в «Пауза» или здесь же.")
+
+    def _on_contact_model(self, dialog_id: int, index: int) -> None:
+        if self._contacts_store is None:
+            return
+        entry = self._contacts_store.get(str(dialog_id), {})
+        if not isinstance(entry, dict):
+            entry = {}
+        if index <= 0 or self._model_manager is None:
+            entry["model_id"] = None
+        else:
+            installed = self._model_manager.installed()
+            entry["model_id"] = installed[index - 1].id if index - 1 < len(installed) else None
+        self._contacts_store.set(str(dialog_id), entry)
 
     def _on_contact_override(self, dialog_id: int, value: str) -> None:
         if self._contacts_store is None:
@@ -857,10 +921,15 @@ class LocalAiAssistantPlugin(BasePlugin):
         return None
 
     def _ensure_engine_loaded(self, model: ModelInfo) -> None:
+        """Load *model* into the engine (no-op if it is already loaded)."""
+        if self._engine is not None and self._engine.is_loaded \
+                and self._loaded_model_id == model.id:
+            return
         if self._engine is None:
             self._engine = LlamaEngine(lib_path=self._resolve_native_lib_path())
         self._engine.load_library()
         self._engine.load_model(str(self._model_manager.path_for(model)))
+        self._loaded_model_id = model.id
 
     def _models_page(self) -> List[Any]:
         items: List[Any] = [Header(text="Модель")]
@@ -878,11 +947,12 @@ class LocalAiAssistantPlugin(BasePlugin):
             items.append(Text(text="Отменить загрузку", red=True,
                                on_click=lambda _ctx: self._download_cancel.set()))
         selected = self._model_manager.selected() if self._model_manager else None
-        if selected is not None:
-            items.append(Text(
-                text=f"Выбрана модель: {selected.name}",
-                subtext="Генерация выполняется локально, без внешних сервисов.",
-            ))
+        items.append(Text(
+            text=f"Текущая модель: {selected.name if selected else 'не выбрана'}",
+            subtext="Генерация выполняется локально, без внешних сервисов. "
+                    "Для отдельного контакта модель можно переопределить "
+                    "в разделе «Контакты».",
+        ))
         for model in CATALOG:
             installed = bool(self._model_manager and self._model_manager.is_installed(model))
             fits = device.fits(model)
@@ -1013,6 +1083,7 @@ class LocalAiAssistantPlugin(BasePlugin):
                 self._engine.unload()
             except Exception:
                 pass
+            self._loaded_model_id = None
         if self._model_manager.delete(model):
             self.set_setting("selected_model_id", self._model_manager.selected_model_id)
             BulletinHelper.show_info(f"Модель {model.name} удалена.")
@@ -1027,6 +1098,7 @@ class LocalAiAssistantPlugin(BasePlugin):
                 self._engine.unload()
             except Exception:
                 pass
+            self._loaded_model_id = None
         for model in CATALOG:
             self._model_manager.delete(model)
         self.set_setting("selected_model_id", None)
@@ -1077,12 +1149,14 @@ class LocalAiAssistantPlugin(BasePlugin):
 
     def create_settings(self) -> List[Any]:
         engine_status = self.get_setting("engine_status", "не загружена")
+        selected = self._model_manager.selected() if self._model_manager else None
+        current_model = selected.name if selected else "не выбрана"
         return [
             Header(text="Локальный ИИ-ассистент"),
             Text(
                 text="Автоответ выключен по умолчанию. Для каждого контакта выберите режим: "
                      "«Выключено», «Предлагать черновики» или «Отвечать автоматически».",
-                subtext=f"Модель: {engine_status}",
+                subtext=f"Текущая модель: {current_model} · статус: {engine_status}",
             ),
             Switch(
                 key="enabled", text="Включить ИИ-ассистент", default=True,

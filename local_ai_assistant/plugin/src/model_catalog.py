@@ -278,6 +278,21 @@ def verify_file(
     return True
 
 
+def resolve_effective_model_id(
+    contact_model_id: Optional[str],
+    global_model_id: Optional[str],
+    installed_ids: set,
+) -> Optional[str]:
+    """Pick the model for a contact.
+
+    A per-contact choice wins only when that model is actually installed;
+    otherwise fall back to the global selection (which may itself be None).
+    """
+    if contact_model_id and contact_model_id in installed_ids:
+        return contact_model_id
+    return global_model_id
+
+
 @dataclass
 class ModelManager:
     """Tracks installed model files under a local directory."""

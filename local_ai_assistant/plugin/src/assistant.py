@@ -41,7 +41,10 @@ class ContactMode(enum.Enum):
     AUTO = "auto"
 
     @classmethod
-    def from_value(cls, value: object, default: "ContactMode" = DISABLED) -> "ContactMode":
+    def from_value(cls, value: object, default: Optional["ContactMode"] = None) -> "ContactMode":
+        # NOTE: do not use ``default=DISABLED`` in the signature — inside an
+        # Enum class body the name still refers to the raw string value, so
+        # the default would be 'disabled' instead of the enum member.
         if isinstance(value, cls):
             return value
         if isinstance(value, str):
@@ -49,7 +52,9 @@ class ContactMode(enum.Enum):
                 return cls(value.lower())
             except ValueError:
                 pass
-        return default
+        if isinstance(default, cls):
+            return default
+        return cls.DISABLED
 
 
 @dataclass(frozen=True)

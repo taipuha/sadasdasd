@@ -17,6 +17,7 @@ from model_catalog import (
     detect_device,
     download_file,
     parse_meminfo,
+    resolve_effective_model_id,
     sha256_of,
     verify_file,
 )
@@ -105,6 +106,18 @@ def test_download_cancel_removes_part(tmp_path):
                       opener=lambda req, timeout: FakeResponse(b"x" * 10), cancel=cancel)
     assert not (tmp_path / "m.gguf.part").exists()
     assert not (tmp_path / "m.gguf").exists()
+
+
+def test_resolve_effective_model_id():
+    installed = {"qwen2.5-1.5b-q4km", "qwen2.5-3b-q4km"}
+    # Per-contact choice wins when installed.
+    assert resolve_effective_model_id("qwen2.5-3b-q4km", "qwen2.5-1.5b-q4km", installed) == "qwen2.5-3b-q4km"
+    # No per-contact choice -> global.
+    assert resolve_effective_model_id(None, "qwen2.5-1.5b-q4km", installed) == "qwen2.5-1.5b-q4km"
+    # Per-contact model was deleted -> fall back to global.
+    assert resolve_effective_model_id("qwen2.5-7b-q4km", "qwen2.5-1.5b-q4km", installed) == "qwen2.5-1.5b-q4km"
+    # Nothing selected anywhere.
+    assert resolve_effective_model_id(None, None, installed) is None
 
 
 def test_model_manager(tmp_path):
