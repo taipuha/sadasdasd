@@ -1,0 +1,10 @@
+id: local_ai_assistant
+name: Local AI Assistant
+description: "{plugin_description}"
+author: "taipuha"
+version: "1.0.0"
+icon: exteraPlugins/1
+app_version: ">=12.5.1"
+sdk_version: ">=1.4.4.3"
+requirements: ""
+category: ["integrations", "chats"]

@@ -1,0 +1,4 @@
+metainfo: plugin/meta.yml
+main: plugin/src/main.py
+strings: plugin/locales
+assets: plugin/res

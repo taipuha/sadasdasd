@@ -1,0 +1,5 @@
+plugin_description: >-
+  A local AI assistant that drafts replies in the account owner's style.
+  Models run entirely on-device (GGUF via libllama). Per-contact modes:
+  disabled, drafts only, or auto-reply. Auto-reply is off by default and
+  never answers sensitive topics without review.
