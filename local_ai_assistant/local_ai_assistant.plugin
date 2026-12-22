@@ -1,0 +1,2905 @@
+"""Local AI Assistant for exteraGram (single-file plugin).
+
+Drafts replies in the account owner's style with a fully local GGUF model
+(libllama.so via ctypes, llama.cpp b6583). Per contact: disabled / drafts /
+auto-reply. Auto-reply is OFF by default and never answers sensitive
+topics without review. No message content leaves the device and nothing
+is logged. See the modular sources in plugin/src (same code, split).
+"""
+
+from __future__ import annotations
+
+
+# =====================================================================
+# storage.py
+# =====================================================================
+
+"""JSON storage helpers.
+
+Pure standard-library module. On device, paths come from ``file_utils``
+(``get_plugins_dir()``); in tests, any ``pathlib.Path`` works. This module
+never touches Telegram APIs and never logs message content.
+"""
+
+
+import json
+import os
+import threading
+from pathlib import Path
+from typing import Any, Dict, Optional
+
+
+class JsonStore:
+    """Small thread-safe JSON document store with atomic writes.
+
+    Writes go to ``<path>.tmp`` first and are then renamed over the target,
+    so a crash mid-write cannot corrupt the previous good copy.
+    """
+
+    def __init__(self, path: str | os.PathLike[str], default: Any = None):
+        self.path = Path(path)
+        self.default = default if default is not None else {}
+        self._lock = threading.RLock()
+        self._data: Any = self._load()
+
+    def _load(self) -> Any:
+        try:
+            with self.path.open("r", encoding="utf-8") as fh:
+                return json.load(fh)
+        except FileNotFoundError:
+            return self.default
+        except (json.JSONDecodeError, OSError):
+            # Corrupt file: fall back to the default rather than crash.
+            # The next save() will overwrite it with valid JSON.
+            return self.default
+
+    def data(self) -> Any:
+        """Return the live document (mutate via :meth:`save`)."""
+        with self._lock:
+            return self._data
+
+    def save(self, data: Any = None) -> None:
+        """Persist *data* (or the current in-memory document)."""
+        with self._lock:
+            if data is not None:
+                self._data = data
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(self.path.suffix + ".tmp")
+            with tmp.open("w", encoding="utf-8") as fh:
+                json.dump(self._data, fh, ensure_ascii=False, indent=1)
+            os.replace(tmp, self.path)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        with self._lock:
+            if isinstance(self._data, dict):
+                return self._data.get(key, default)
+            return default
+
+    def set(self, key: str, value: Any) -> None:
+        with self._lock:
+            if not isinstance(self._data, dict):
+                self._data = {}
+            self._data[key] = value
+            self.save()
+
+    def delete(self) -> bool:
+        """Remove the backing file. Returns True if it existed."""
+        try:
+            self.path.unlink()
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+
+    @property
+    def exists(self) -> bool:
+        return self.path.exists()
+
+
+def read_json_file(path: str | os.PathLike[str], default: Any = None) -> Any:
+    try:
+        with Path(path).open("r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return default
+
+
+def write_json_file(path: str | os.PathLike[str], data: Any) -> None:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    with tmp.open("w", encoding="utf-8") as fh:
+        json.dump(data, fh, ensure_ascii=False, indent=1)
+    os.replace(tmp, path)
+
+
+# =====================================================================
+# assistant.py
+# =====================================================================
+
+"""Core decision logic for the local AI assistant.
+
+This module is deliberately free of Telegram / Android / SDK imports so it
+can be unit-tested on a plain host. It answers one question:
+
+    "For this incoming message, should the assistant do nothing, prepare a
+    draft, or send an auto-reply?"
+
+Safety invariants enforced here (and only here):
+
+* Auto-reply is opt-in per contact and OFF by default.
+* A global pause disables everything, including drafts.
+* The same message is never processed twice (dedup guard).
+* Rate limits prevent reply loops / bursts.
+* Sensitive topics (health, money, legal, secrets, crisis, commitments)
+  and low-confidence situations always downgrade auto-reply to a draft.
+* Group chats never auto-reply unless explicitly allowed globally *and*
+  enabled for that specific chat.
+* Outgoing (own) messages are never answered.
+"""
+
+
+import enum
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from typing import Deque, Dict, Iterable, List, Optional, Sequence, Set
+
+# ---------------------------------------------------------------------------
+# Modes and data types
+# ---------------------------------------------------------------------------
+
+
+class ContactMode(enum.Enum):
+    """Per-contact AI mode. ``DISABLED`` is the safe default."""
+
+    DISABLED = "disabled"
+    DRAFT = "draft"
+    AUTO = "auto"
+
+    @classmethod
+    def from_value(cls, value: object, default: "ContactMode" = DISABLED) -> "ContactMode":
+        if isinstance(value, cls):
+            return value
+        if isinstance(value, str):
+            try:
+                return cls(value.lower())
+            except ValueError:
+                pass
+        return default
+
+
+@dataclass(frozen=True)
+class IncomingMessage:
+    """Normalised view of a Telegram message (no SDK types leak in here)."""
+
+    account: int
+    dialog_id: int
+    message_id: int
+    sender_id: int
+    text: str
+    is_out: bool = False  # True for messages sent by the account owner
+    is_group: bool = False  # group / supergroup / channel
+    is_media_only: bool = False
+    date: int = 0
+
+
+@dataclass
+class Decision:
+    """Outcome of :func:`decide`."""
+
+    action: str  # "ignore" | "draft" | "auto_send"
+    reason: str = ""
+    sensitive: bool = False
+    uncertain: bool = False
+
+    @property
+    def should_generate(self) -> bool:
+        return self.action in ("draft", "auto_send")
+
+
+@dataclass
+class GlobalSettings:
+    """Plugin-wide switches (stored via ``BasePlugin`` settings on device)."""
+
+    enabled: bool = True
+    paused: bool = False
+    allow_group_auto: bool = False
+    context_size: int = 8
+    auto_cooldown_seconds: int = 30
+    auto_max_per_hour: int = 20
+    engine_available: bool = False
+    model_loaded: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Sensitive-topic detection
+# ---------------------------------------------------------------------------
+
+# Each category maps to (regexes). Matching is case-insensitive and works on
+# both Russian and English. This is a heuristic safety net, not a classifier:
+# when in doubt it flags the message, and auto-reply is downgraded to a draft.
+_SENSITIVE_PATTERNS: Dict[str, List[re.Pattern]] = {}
+
+
+def _compile(patterns: Dict[str, List[str]]) -> Dict[str, List[re.Pattern]]:
+    return {
+        name: [re.compile(p, re.IGNORECASE) for p in pats]
+        for name, pats in patterns.items()
+    }
+
+
+_SENSITIVE_PATTERNS = _compile(
+    {
+        "health": [
+            r"\b(диагноз|лечение|лекарств\w*|доза|симптом\w*|больн\w*|боль в|"
+            r"давлен\w*|температур\w*|аллерг\w*|врач\w*|больниц\w*|здоровь\w*)\b",
+            r"\b(diagnos\w*|treatment|medication\w*|dosage|symptom\w*|sick|"
+            r"doctor\w*|hospital\w*|pain|fever|prescription|therapy)\b",
+        ],
+        "money": [
+            r"\b(перевод\w*|оплатив\w*|деньги|счёт|реквизит\w*|карточк\w*|"
+            r"квитанц\w*|долг\w*|зарплат\w*|кредит\w*|налог\w*|банк\w*|"
+            r"цен[ауы]|стоимост\w*|скидк\w*|зарплата)\b",
+            r"\b(payment\w*|pay me|transfer\w*|bank\w*|card number|"
+            r"invoice|salary|loan|tax\w*|price|refund|wallet)\b",
+            r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b",  # card-like number
+        ],
+        "legal": [
+            r"\b(договор\w*|юрист\w*|суд\w*|иск\w*|адвокат\w*|позов\w*|"
+            r"ответственност\w*|штраф\w*|правонаруш\w*|соглашен\w*|заказ\w*)\b",
+            r"\b(lawsuit|attorney|lawyer|legal|court|contract|settlement|"
+            r"liabilit\w*|fine|violation)\b",
+        ],
+        "secrets": [
+            r"\b(парол\w*|код\w* \w*|секретн\w*|пин[- ]?код|одноразов\w* код|"
+            r"доступ\w* к (аккаунт|почт|парол))\b",
+            r"\b(password\w*|pin[- ]?code|secret|one[- ]?time code|otp|"
+            r"recovery code|api[- ]?key|seed phrase)\b",
+            r"\b\d{4}\b",  # bare 4-digit code (OTP) — only when combined with "code"-ish words below
+        ],
+        "crisis": [
+            r"\b(суицид\w*|не хочу жить|хочу умереть|покончить с собой|"
+            r"убийств\w*|насильств\w*|угроз\w*|самоповрежд\w*)\b",
+            r"\b(suicid\w*|kill myself|end my life|self[- ]?harm|"
+            r"hurt myself|abuse|violence|threaten\w*)\b",
+        ],
+        "commitment": [
+            r"\b(обеща\w*|гарантиру\w*|сделаю к|пришлю (сегодня|завтра|к)|"
+            r"договорюсь|подпишу|забронирую|оплачу|встречусь|приеду|"
+            r"завтра (пришлю|сделаю|буду|приеду)|к (понедельник|вторник|"
+            r"среду|четверг|пятницу|субботу|воскресенье|вечеру|утру))\b",
+            r"\b(i promise|i guarantee|i will (send|do|pay|come|sign)|"
+            r"book(ed|ing)|reserve|confirm(ed|ing)|deadline)\b",
+        ],
+        "personal_data": [
+            r"\b\d{2}[\s-]\d{3}[\s-]\d{2}[\s-]\d{2}\b",  # RU phone
+            r"\+\d[\d\s\-()]{9,}",  # international phone
+            r"\b\d{4}\s?\d{6}\s?\d{5}\b",  # passport-like
+            r"\b(паспорт\w*|адрес\w* прописк|дата рождения|снилс|инн)\b",
+            r"\b(passport|date of birth|social security)\b",
+        ],
+    }
+)
+
+# Bare 4-digit numbers alone are too noisy; only treat as secret when the
+# message also mentions a code-like word.
+_CODE_WORD = re.compile(
+    r"\b(код|code|otp|парол|password|пин|pin|подтвержд\w*|верификац\w*)\b",
+    re.IGNORECASE,
+)
+
+
+class SensitiveDetector:
+    """Heuristic detector; returns the set of matched categories."""
+
+    def detect(self, text: str) -> Set[str]:
+        if not text:
+            return set()
+        found: Set[str] = set()
+        for category, patterns in _SENSITIVE_PATTERNS.items():
+            for pattern in patterns:
+                if pattern.search(text):
+                    if category == "secrets" and pattern.pattern == r"\b\d{4}\b":
+                        if not _CODE_WORD.search(text):
+                            continue
+                    found.add(category)
+                    break
+        return found
+
+    def is_sensitive(self, text: str) -> bool:
+        return bool(self.detect(text))
+
+
+# ---------------------------------------------------------------------------
+# Dedup guard and rate limiter
+# ---------------------------------------------------------------------------
+
+
+class DedupGuard:
+    """Remember recently processed messages so one update never replies twice.
+
+    Keys are ``(account, dialog_id, message_id)``. Bounded FIFO storage.
+    """
+
+    def __init__(self, max_entries: int = 2000):
+        self._seen: "OrderedSet" = _OrderedSet(max_entries)
+
+    def check_and_mark(self, account: int, dialog_id: int, message_id: int) -> bool:
+        """Return True if this is a duplicate, otherwise record it."""
+        return self._seen.add((account, dialog_id, message_id))
+
+
+class _OrderedSet:
+    """Bounded set with FIFO eviction (dict preserves insertion order)."""
+
+    def __init__(self, max_entries: int):
+        self._max = max(1, max_entries)
+        self._items: Dict[tuple, None] = {}
+
+    def add(self, key: tuple) -> bool:
+        if key in self._items:
+            return True
+        self._items[key] = None
+        while len(self._items) > self._max:
+            self._items.pop(next(iter(self._items)))
+        return False
+
+
+class RateLimiter:
+    """Throttle auto-replies: per-contact cooldown and hourly cap."""
+
+    def __init__(self):
+        self._last_auto: Dict[int, float] = {}
+        self._hourly: Dict[int, Deque[float]] = {}
+
+    def allow_auto(self, dialog_id: int, now: float, cooldown: int, max_per_hour: int) -> bool:
+        last = self._last_auto.get(dialog_id)
+        if last is not None and now - last < max(0, cooldown):
+            return False
+        window = self._hourly.setdefault(dialog_id, deque())
+        cutoff = now - 3600
+        while window and window[0] <= cutoff:
+            window.popleft()
+        if len(window) >= max(1, max_per_hour):
+            return False
+        return True
+
+    def record_auto(self, dialog_id: int, now: float) -> None:
+        self._last_auto[dialog_id] = now
+        self._hourly.setdefault(dialog_id, deque()).append(now)
+
+
+# ---------------------------------------------------------------------------
+# Decision pipeline
+# ---------------------------------------------------------------------------
+
+
+def _is_low_confidence(text: str) -> bool:
+    """True when the message is too vague to answer safely on its own."""
+    stripped = text.strip()
+    if not stripped:
+        return True
+    if len(stripped) <= 2:  # "??", "ок", single emoji, …
+        return True
+    # Pure punctuation / emoji-only messages carry no actionable content.
+    if not any(ch.isalnum() for ch in stripped):
+        return True
+    return False
+
+
+def decide(
+    msg: IncomingMessage,
+    *,
+    settings: GlobalSettings,
+    contact_mode: ContactMode,
+    detector: SensitiveDetector,
+    dedup: DedupGuard,
+    limiter: RateLimiter,
+    user_already_replied: bool = False,
+    now: Optional[float] = None,
+) -> Decision:
+    """Decide what to do with one incoming message. Pure — no I/O."""
+    if now is None:
+        now = time.time()
+
+    # 1. Never answer ourselves, service messages, or non-text content.
+    if msg.is_out:
+        return Decision("ignore", "own_message")
+    if msg.is_media_only or not msg.text.strip():
+        return Decision("ignore", "no_text")
+    if not settings.enabled:
+        return Decision("ignore", "plugin_disabled")
+    if settings.paused:
+        return Decision("ignore", "global_pause")
+
+    # 2. Deduplicate before doing any expensive work.
+    if dedup.check_and_mark(msg.account, msg.dialog_id, msg.message_id):
+        return Decision("ignore", "duplicate")
+
+    # 3. The user already answered manually — do not pile on.
+    if user_already_replied:
+        return Decision("ignore", "user_already_replied")
+
+    # 4. Per-contact mode. DISABLED is the default for unknown contacts.
+    if contact_mode is ContactMode.DISABLED:
+        return Decision("ignore", "mode_disabled")
+
+    # 5. Groups: never auto unless explicitly allowed globally AND the chat
+    #    was explicitly set to AUTO.
+    if msg.is_group and contact_mode is ContactMode.AUTO and not settings.allow_group_auto:
+        return Decision("draft", "group_auto_blocked", uncertain=True)
+
+    # 6. Sensitive topics and low-confidence messages never auto-send.
+    sensitive = detector.detect(msg.text)
+    uncertain = _is_low_confidence(msg.text)
+    if sensitive or uncertain:
+        reason = "sensitive:" + ",".join(sorted(sensitive)) if sensitive else "low_confidence"
+        return Decision(
+            "draft",
+            reason,
+            sensitive=bool(sensitive),
+            uncertain=uncertain,
+        )
+
+    # 7. Draft mode always produces a draft.
+    if contact_mode is ContactMode.DRAFT:
+        return Decision("draft", "mode_draft")
+
+    # 8. Auto mode needs a working local engine and rate-limit approval.
+    if not (settings.engine_available and settings.model_loaded):
+        return Decision("draft", "engine_unavailable", uncertain=True)
+    if not limiter.allow_auto(
+        msg.dialog_id,
+        now=now,
+        cooldown=settings.auto_cooldown_seconds,
+        max_per_hour=settings.auto_max_per_hour,
+    ):
+        return Decision("draft", "rate_limited", uncertain=True)
+
+    return Decision("auto_send", "ok")
+
+
+def record_auto_send(limiter: RateLimiter, dialog_id: int, now: Optional[float] = None) -> None:
+    limiter.record_auto(dialog_id, now if now is not None else time.time())
+
+
+# ---------------------------------------------------------------------------
+# Post-generation safety checks
+# ---------------------------------------------------------------------------
+
+_PLACEHOLDER = re.compile(r"\[.*?\]\s*\(?[^)]*\)?|\bTODO\b|\bLorem ipsum\b", re.IGNORECASE)
+_AI_SELF_REF = re.compile(
+    r"as an (ai|language model)|я (искусственн\w* (интеллект|модель)|ии|бот)",
+    re.IGNORECASE,
+)
+_URL = re.compile(r"https?://|www\.", re.IGNORECASE)
+_CARD_LIKE = re.compile(r"\b\d{4}\s?\d{4}\s?\d{4}\s?\d{4}\b")
+
+
+@dataclass
+class PostCheckResult:
+    ok: bool
+    reasons: List[str] = field(default_factory=list)
+
+
+def post_check(text: str, *, max_length: int = 1200) -> PostCheckResult:
+    """Validate a generated reply before it may be auto-sent.
+
+    Any failure downgrades the decision to a draft (or drops it if the text
+    is unusable). The user must never see a hallucinated promise sent alone.
+    """
+    reasons: List[str] = []
+    if not text or not text.strip():
+        reasons.append("empty")
+    if len(text) > max_length:
+        reasons.append("too_long")
+    if _PLACEHOLDER.search(text):
+        reasons.append("placeholder")
+    if _AI_SELF_REF.search(text):
+        reasons.append("ai_self_reference")
+    if _CARD_LIKE.search(text):
+        reasons.append("card_like_number")
+    return PostCheckResult(ok=not reasons, reasons=reasons)
+
+
+def final_action(
+    decision: Decision,
+    generated: str,
+    *,
+    max_length: int = 1200,
+) -> str:
+    """Map a generation result to ``auto_send`` / ``draft`` / ``ignore``.
+
+    Auto-send survives only if the original decision was auto_send *and*
+    the text passes every post-check. Everything else becomes a draft for
+    human review; unusable text is ignored entirely.
+    """
+    if decision.action == "ignore":
+        return "ignore"
+    check = post_check(generated, max_length=max_length)
+    if not check.ok and "empty" in check.reasons:
+        return "ignore"
+    if decision.action == "auto_send" and not check.ok:
+        return "draft"
+    return decision.action
+
+
+# =====================================================================
+# style.py
+# =====================================================================
+
+"""Style profile: questionnaire, local analysis, prompt building.
+
+Privacy rules baked into this module:
+
+* Analysis only ever sees messages the user explicitly selected.
+* Analysis stores *aggregates* (length, emoji rate, phrase frequencies),
+  never raw message texts. The profile keeps at most a handful of short
+  generic phrases (<= 4 words) and the user can edit/remove them.
+* The prompt instructs the model not to invent facts, promises, dates or
+  actions, and to ask a clarifying question when unsure.
+"""
+
+
+import math
+import re
+from collections import Counter
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Sequence, Tuple
+
+# Emoji detection without third-party packages: most emoji live outside the
+# Basic Multilingual Plane plus a few BMP ranges.
+_EMOJI_RE = re.compile(
+    "["
+    "\U0001F300-\U0001FAFF"  # symbols & pictographs, emoticons, supplemental
+    "\u2600-\u27BF"          # misc symbols / dingbats
+    "\u2300-\u23FF"          # misc technical
+    "\uFE0F"                 # variation selector
+    "]",
+    flags=re.UNICODE,
+)
+
+_GREETING_RE = re.compile(r"^\s*(привет|здравствуй|добрый|доброе|добрый вечер|салют|хай|hello|hi|hey)\b", re.IGNORECASE)
+
+# Russian stopwords for phrase extraction — generic words that would make
+# "frequent phrases" meaningless. Kept small on purpose.
+_STOPWORDS_RU = {
+    "и", "в", "на", "не", "что", "это", "как", "а", "но", "да", "то", "у",
+    "о", "с", "по", "за", "из", "к", "от", "до", "при", "для", "его", "ее",
+    "его", "их", "мы", "вы", "он", "она", "оно", "я", "ты", "они", "этот",
+    "эта", "эти", "тот", "те", "был", "была", "было", "были", "есть", "нет",
+    "так", "же", "бы", "или", "когда", "где", "кто", "чем", "чтобы", "если",
+    "уже", "ещё", "еще", "очень", "совсем", "мне", "тебе", "нам", "вам",
+    "его", "ее", "много", "мало", "сейчас", "потом", "сегодня", "завтра",
+}
+_STOPWORDS_EN = {
+    "the", "a", "an", "and", "or", "but", "of", "to", "in", "on", "at",
+    "for", "with", "is", "are", "was", "were", "it", "this", "that", "i",
+    "you", "he", "she", "we", "they", "my", "your", "ok", "okay", "yes",
+    "no", "not", "do", "does", "did", "have", "has", "had", "be", "been",
+    "so", "just", "now", "then", "when", "where", "what", "who", "how",
+    "will", "would", "can", "could", "please", "thanks", "thank",
+}
+
+_MAX_PHRASES = 8
+_MAX_PHRASE_WORDS = 4
+_MIN_PHRASE_OCCURRENCES = 3
+
+
+@dataclass
+class StyleProfile:
+    """Editable description of how the account owner writes."""
+
+    tone: str = "friendly"  # friendly | neutral | formal | playful | laconic
+    length: str = "medium"  # short | medium | long
+    formality: int = 1  # 0 informal, 1 neutral, 2 formal
+    emoji_level: str = "rare"  # none | rare | often
+    language: str = "auto"  # auto (mirror incoming) | ru | en | any
+    favorite_phrases: List[str] = field(default_factory=list)
+    signature: str = ""  # e.g. a sign-off the owner often uses
+    custom_instructions: str = ""  # free-form, user-edited description
+    do_rules: List[str] = field(default_factory=list)
+    dont_rules: List[str] = field(default_factory=list)
+
+    def to_dict(self) -> Dict:
+        return {
+            "tone": self.tone,
+            "length": self.length,
+            "formality": self.formality,
+            "emoji_level": self.emoji_level,
+            "language": self.language,
+            "favorite_phrases": list(self.favorite_phrases),
+            "signature": self.signature,
+            "custom_instructions": self.custom_instructions,
+            "do_rules": list(self.do_rules),
+            "dont_rules": list(self.dont_rules),
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict) -> "StyleProfile":
+        if not isinstance(data, dict):
+            return cls()
+        try:
+            formality = int(data.get("formality", 1))
+        except (TypeError, ValueError):
+            formality = 1
+        return cls(
+            tone=str(data.get("tone", "friendly")),
+            length=str(data.get("length", "medium")),
+            formality=max(0, min(2, formality)),
+            emoji_level=str(data.get("emoji_level", "rare")),
+            language=str(data.get("language", "auto")),
+            favorite_phrases=[str(p) for p in data.get("favorite_phrases", []) if str(p).strip()],
+            signature=str(data.get("signature", "")),
+            custom_instructions=str(data.get("custom_instructions", "")),
+            do_rules=[str(r) for r in data.get("do_rules", []) if str(r).strip()],
+            dont_rules=[str(r) for r in data.get("dont_rules", []) if str(r).strip()],
+        )
+
+
+def build_system_prompt(
+    profile: StyleProfile,
+    *,
+    contact_override: Optional[Dict] = None,
+    context_size: int = 8,
+    language_hint: Optional[str] = None,
+) -> str:
+    """Build the instruction block sent to the local model.
+
+    The prompt is in English (small multilingual models follow English
+    instructions more reliably) but explicitly orders the model to answer
+    in the language of the last incoming message.
+    """
+    tone_words = {
+        "friendly": "friendly and warm",
+        "neutral": "neutral and polite",
+        "formal": "formal and reserved",
+        "playful": "playful and light",
+        "laconic": "very laconic, terse",
+    }.get(profile.tone, "friendly and warm")
+
+    length_words = {
+        "short": "1-2 short sentences",
+        "medium": "2-4 sentences",
+        "long": "a few sentences, may be detailed",
+    }.get(profile.length, "2-4 sentences")
+
+    formality_words = {0: "informal, as if texting a close friend",
+                       1: "neutral, everyday register",
+                       2: "formal, business-like"}[profile.formality]
+
+    emoji_words = {
+        "none": "Do not use emojis at all.",
+        "rare": "Use an emoji only occasionally (at most one per reply).",
+        "often": "Use emojis naturally, a few per reply is fine.",
+    }.get(profile.emoji_level, "Use an emoji only occasionally.")
+
+    lang = (language_hint or profile.language or "auto").lower()
+    if lang == "auto":
+        language_line = (
+            "Answer in exactly the same language as the last incoming message "
+            "from the contact (Russian or English)."
+        )
+    elif lang in ("ru", "en"):
+        language_line = f"Answer always in {'Russian' if lang == 'ru' else 'English'}, regardless of the incoming language."
+    else:
+        language_line = "Answer in the language of the last incoming message."
+
+    lines = [
+        "You are drafting replies for the owner of a Telegram account. "
+        "You write exactly in the owner's style. You never reveal you are AI.",
+        f"Style: {tone_words}. Length: about {length_words}. Register: {formality_words}.",
+        emoji_words,
+        language_line,
+        "Hard rules:",
+        "- Only answer the last incoming message, using the recent history as context.",
+        "- Do NOT invent facts, dates, prices, plans, promises or actions. "
+        "If you do not know something, say you will check, or ask a clarifying question.",
+        "- Do NOT promise to send, do, pay, book or meet anything unless the owner "
+        "already said so in the history.",
+        "- Do NOT copy messages from the history verbatim.",
+        "- Do not mention models, prompts or AI.",
+    ]
+    if profile.favorite_phrases:
+        lines.append("Phrases the owner likes to use (use naturally, not in every reply): "
+                     + ", ".join(f'"{p}"' for p in profile.favorite_phrases[:8]))
+    if profile.signature:
+        lines.append(f"The owner often signs off with: \"{profile.signature}\"")
+    if profile.do_rules:
+        lines.append("Always: " + "; ".join(profile.do_rules))
+    if profile.dont_rules:
+        lines.append("Never: " + "; ".join(profile.dont_rules))
+    if profile.custom_instructions.strip():
+        lines.append("Owner's custom style description:\n" + profile.custom_instructions.strip())
+
+    if contact_override:
+        extra = contact_override.get("custom_instructions")
+        if isinstance(extra, str) and extra.strip():
+            lines.append("For this specific contact: " + extra.strip())
+        override_tone = contact_override.get("tone")
+        if isinstance(override_tone, str) and override_tone.strip():
+            lines.append(f"For this contact the tone is: {override_tone.strip()}")
+
+    lines.append(f"Recent history contains at most the last {context_size} messages.")
+    return "\n".join(lines)
+
+
+def build_user_prompt(system_prompt: str, history: Sequence[Tuple[str, str]], last_text: str) -> str:
+    """Assemble the full prompt: system block + labelled history + task."""
+    parts = [system_prompt, "", "Conversation history (oldest first):"]
+    for role, text in history:
+        speaker = "Owner" if role == "owner" else "Contact"
+        parts.append(f"{speaker}: {text}")
+    parts.append("")
+    parts.append(f'Contact (last message): "{last_text}"')
+    parts.append("")
+    parts.append("Write the owner's reply now. Output ONLY the reply text, no quotes, no explanation.")
+    return "\n".join(parts)
+
+
+# ---------------------------------------------------------------------------
+# Local analysis of user-selected chats (aggregate statistics only)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class AnalysisReport:
+    """Aggregated statistics — raw messages are never stored here."""
+
+    message_count: int
+    avg_words: float
+    avg_chars: float
+    emoji_rate: float  # fraction of messages containing >= 1 emoji
+    greeting_rate: float
+    caps_rate: float  # fraction of first letters capitalised (sentence style)
+    exclamation_rate: float
+    question_rate: float
+    frequent_phrases: List[str] = field(default_factory=list)
+    suggested: Optional[StyleProfile] = None
+
+    def to_dict(self) -> Dict:
+        return {
+            "message_count": self.message_count,
+            "avg_words": round(self.avg_words, 2),
+            "avg_chars": round(self.avg_chars, 2),
+            "emoji_rate": round(self.emoji_rate, 3),
+            "greeting_rate": round(self.greeting_rate, 3),
+            "caps_rate": round(self.caps_rate, 3),
+            "exclamation_rate": round(self.exclamation_rate, 3),
+            "question_rate": round(self.question_rate, 3),
+            "frequent_phrases": list(self.frequent_phrases),
+            "suggested": self.suggested.to_dict() if self.suggested else None,
+        }
+
+
+def _tokenize_words(text: str) -> List[str]:
+    return re.findall(r"[0-9A-Za-zА-Яа-яЁё]+(?:['’\-][0-9A-Za-zА-Яа-яЁё]+)*", text.lower())
+
+
+def _extract_phrases(messages: Sequence[str]) -> List[str]:
+    """Frequent short n-grams (2..4 words), stopword-filtered, de-duplicated.
+
+    Only *generic* short phrases are kept (e.g. "спасибо большое",
+    "всего доброго"); single words and long spans are excluded so the
+    profile never becomes a copy of the owner's messages.
+    """
+    counter: Counter = Counter()
+    for text in messages:
+        words = _tokenize_words(text)
+        for n in (2, 3, 4):
+            for i in range(len(words) - n + 1):
+                gram = words[i:i + n]
+                if any(w in _STOPWORDS_RU or w in _STOPWORDS_EN for w in gram):
+                    continue
+                counter[" ".join(gram)] += 1
+    ranked = [(phrase, count) for phrase, count in counter.most_common()
+              if count >= _MIN_PHRASE_OCCURRENCES]
+    # Prefer shorter, more distinctive phrases; drop phrases contained in others.
+    ranked.sort(key=lambda item: (len(item[0].split()), -item[1]))
+    chosen: List[str] = []
+    for phrase, _count in ranked:
+        if any(phrase in other or other in phrase for other in chosen):
+            continue
+        chosen.append(phrase)
+        if len(chosen) >= _MAX_PHRASES:
+            break
+    return chosen
+
+
+def analyze_messages(outgoing_messages: Sequence[str]) -> AnalysisReport:
+    """Compute a style profile from the owner's *own* messages only.
+
+    Caller must filter to outgoing messages and to chats the user selected.
+    """
+    texts = [m for m in outgoing_messages if m and m.strip()]
+    if not texts:
+        return AnalysisReport(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, [], None)
+
+    word_counts = [len(_tokenize_words(t)) for t in texts]
+    avg_words = sum(word_counts) / len(texts)
+    avg_chars = sum(len(t) for t in texts) / len(texts)
+    emoji_rate = sum(1 for t in texts if _EMOJI_RE.search(t)) / len(texts)
+    greeting_rate = sum(1 for t in texts if _GREETING_RE.match(t)) / len(texts)
+    caps_rate = sum(
+        1 for t in texts if t[:1].isupper()
+    ) / len(texts)
+    exclamation_rate = sum(1 for t in texts if "!" in t) / len(texts)
+    question_rate = sum(1 for t in texts if "?" in t) / len(texts)
+    phrases = _extract_phrases(texts)
+
+    suggested = StyleProfile(
+        length="short" if avg_words <= 8 else ("long" if avg_words >= 35 else "medium"),
+        emoji_level="none" if emoji_rate < 0.05 else ("often" if emoji_rate >= 0.5 else "rare"),
+        formality=2 if caps_rate >= 0.7 else (0 if caps_rate <= 0.2 else 1),
+        favorite_phrases=phrases,
+    )
+    return AnalysisReport(
+        message_count=len(texts),
+        avg_words=avg_words,
+        avg_chars=avg_chars,
+        emoji_rate=emoji_rate,
+        greeting_rate=greeting_rate,
+        caps_rate=caps_rate,
+        exclamation_rate=exclamation_rate,
+        question_rate=question_rate,
+        frequent_phrases=phrases,
+        suggested=suggested,
+    )
+
+
+def merge_profiles(base: StyleProfile, suggested: Optional[StyleProfile]) -> StyleProfile:
+    """Propose a merged profile from analysis, for user review in the UI.
+
+    The statistics-derived fields (length, emoji level, formality) come from
+    the analysis; free-form user data (custom instructions, signature,
+    do/don't rules, tone, language) is always preserved, and favourite
+    phrases are taken from the analysis only if the user has none yet.
+    Callers must let the user confirm before persisting the result.
+    """
+    if suggested is None:
+        return base
+    return StyleProfile(
+        tone=base.tone,
+        length=suggested.length,
+        formality=suggested.formality,
+        emoji_level=suggested.emoji_level,
+        language=base.language,
+        favorite_phrases=list(base.favorite_phrases or suggested.favorite_phrases),
+        signature=base.signature,
+        custom_instructions=base.custom_instructions,
+        do_rules=list(base.do_rules),
+        dont_rules=list(base.dont_rules),
+    )
+
+
+# =====================================================================
+# llama_engine.py
+# =====================================================================
+
+"""Local inference engine: ctypes binding to llama.cpp's C API.
+
+Pinned to llama.cpp release **b6583** (``include/llama.h`` from that tag).
+The struct layouts below were copied field-by-field from that header; do
+not use them against a different llama.cpp build without re-checking.
+
+Why ctypes instead of a Python package? The exteraGram plugin PIP only
+installs pure-Python (``-none-any``) wheels, so ``llama-cpp-python`` (a
+native extension) can never be installed inside the app. The only honest
+local-inference path is a pre-built ``libllama.so`` shipped with the
+plugin and driven through ``ctypes`` (Chaquopy ships ctypes).
+
+Safety: if the library is missing, the ABI mismatches, or any required
+symbol is absent, :class:`EngineUnavailable` is raised and the plugin
+falls back to drafts / no-op. Nothing is ever sent to a remote service.
+"""
+
+
+import ctypes
+import inspect
+import os
+from typing import Callable, Optional
+
+try:
+    from ctypes import (
+        POINTER,
+        Structure,
+        c_bool,
+        c_char_p,
+        c_float,
+        c_int8,
+        c_int32,
+        c_uint32,
+        c_void_p,
+    )
+except ImportError:  # pragma: no cover - ctypes is always present on CPython
+    raise
+
+LLAMA_CPP_TAG = "b6583"
+LLAMA_SO_NAME = "libllama.so"
+
+# ---------------------------------------------------------------------------
+# C ABI structures (llama.h @ b6583)
+# ---------------------------------------------------------------------------
+
+
+class LlamaBatch(Structure):
+    """``struct llama_batch`` from llama.h."""
+
+    _fields_ = [
+        ("n_tokens", c_int32),
+        ("token", POINTER(c_int32)),
+        ("embd", POINTER(c_float)),
+        ("pos", POINTER(c_int32)),
+        ("n_seq_id", POINTER(c_int32)),
+        ("seq_id", POINTER(POINTER(c_int32))),
+        ("logits", POINTER(c_int8)),
+    ]
+
+
+class LlamaModelParams(Structure):
+    """``struct llama_model_params`` from llama.h."""
+
+    _fields_ = [
+        ("devices", c_void_p),
+        ("tensor_buft_overrides", c_void_p),
+        ("n_gpu_layers", c_int32),
+        ("split_mode", c_int32),
+        ("main_gpu", c_int32),
+        ("tensor_split", POINTER(c_float)),
+        ("progress_callback", c_void_p),
+        ("progress_callback_user_data", c_void_p),
+        ("kv_overrides", c_void_p),
+        ("vocab_only", c_bool),
+        ("use_mmap", c_bool),
+        ("use_mlock", c_bool),
+        ("check_tensors", c_bool),
+        ("use_extra_bufts", c_bool),
+    ]
+
+
+class LlamaContextParams(Structure):
+    """``struct llama_context_params`` from llama.h."""
+
+    _fields_ = [
+        ("n_ctx", c_uint32),
+        ("n_batch", c_uint32),
+        ("n_ubatch", c_uint32),
+        ("n_seq_max", c_uint32),
+        ("n_threads", c_int32),
+        ("n_threads_batch", c_int32),
+        ("rope_scaling_type", c_int32),
+        ("pooling_type", c_int32),
+        ("attention_type", c_int32),
+        ("flash_attn_type", c_int32),
+        ("rope_freq_base", c_float),
+        ("rope_freq_scale", c_float),
+        ("yarn_ext_factor", c_float),
+        ("yarn_attn_factor", c_float),
+        ("yarn_beta_fast", c_float),
+        ("yarn_beta_slow", c_float),
+        ("yarn_orig_ctx", c_uint32),
+        ("defrag_thold", c_float),
+        ("cb_eval", c_void_p),
+        ("cb_eval_user_data", c_void_p),
+        ("type_k", c_int32),
+        ("type_v", c_int32),
+        ("abort_callback", c_void_p),
+        ("abort_callback_data", c_void_p),
+        ("embeddings", c_bool),
+        ("offload_kqv", c_bool),
+        ("no_perf", c_bool),
+        ("op_offload", c_bool),
+        ("swa_full", c_bool),
+        ("kv_unified", c_bool),
+    ]
+
+
+class LlamaSamplerChainParams(Structure):
+    _fields_ = [("no_perf", c_bool)]
+
+
+# Opaque handles
+LLAMA_MODEL = c_void_p
+LLAMA_CONTEXT = c_void_p
+LLAMA_VOCAB = c_void_p
+LLAMA_SAMPLER = c_void_p
+
+_REQUIRED_SYMBOLS = (
+    "llama_backend_init",
+    "llama_model_default_params",
+    "llama_context_default_params",
+    "llama_sampler_chain_default_params",
+    "llama_model_load_from_file",
+    "llama_model_free",
+    "llama_init_from_model",
+    "llama_free",
+    "llama_model_get_vocab",
+    "llama_model_n_ctx_train",
+    "llama_n_ctx",
+    "llama_tokenize",
+    "llama_token_to_piece",
+    "llama_vocab_eos",
+    "llama_batch_init",
+    "llama_batch_free",
+    "llama_decode",
+    "llama_sampler_chain_init",
+    "llama_sampler_chain_add",
+    "llama_sampler_free",
+    "llama_sampler_init_top_k",
+    "llama_sampler_init_top_p",
+    "llama_sampler_init_temp",
+    "llama_sampler_sample",
+)
+
+
+class EngineUnavailable(RuntimeError):
+    """Raised when libllama cannot be loaded or is incompatible."""
+
+
+class GenerationError(RuntimeError):
+    """Raised when inference fails mid-generation (model must not be sent)."""
+
+
+def _bind(lib: object, name: str, restype, argtypes) -> Callable:
+    fn = getattr(lib, name, None)
+    if fn is None:
+        raise EngineUnavailable(f"libllama is missing required symbol: {name}")
+    if inspect.ismethod(fn):
+        # Plain Python callable (unit-test fake): bound methods reject
+        # attribute assignment, so wrap it in a closure first.
+        def _wrapped(*args, _fn=fn, **kwargs):
+            return _fn(*args, **kwargs)
+        _wrapped.restype = restype
+        _wrapped.argtypes = list(argtypes)
+        return _wrapped
+    fn.restype = restype
+    fn.argtypes = list(argtypes)
+    return fn
+
+
+class LlamaEngine:
+    """Loads a GGUF model and generates text fully on-device.
+
+    Threading: generation is synchronous and not re-entrant; callers run it
+    on a background queue (``client_utils.run_on_queue``) and serialise
+    access with a lock if needed.
+    """
+
+    def __init__(self, lib_path: Optional[str] = None, *, lib: object = None):
+        self._lib_path = lib_path
+        self._lib = lib  # injectable for tests
+        self._model: Optional[int] = None
+        self._ctx: Optional[int] = None
+        self._vocab: Optional[int] = None
+        self._eos_token: Optional[int] = None
+        self._loaded = False
+        self._fns = {}
+
+    # -- lifecycle ---------------------------------------------------------
+
+    def load_library(self, lib_path: Optional[str] = None) -> None:
+        if self._loaded:
+            return
+        path = lib_path or self._lib_path
+        if self._lib is None:
+            if not path or not os.path.isfile(path):
+                raise EngineUnavailable(
+                    f"libllama not found at {path!r}. Build it with native/build.sh "
+                    f"for this device ABI and place it in the plugin assets."
+                )
+            try:
+                self._lib = ctypes.CDLL(path)
+            except OSError as exc:
+                raise EngineUnavailable(f"Cannot load {path}: {exc}") from exc
+        self._bind_all()
+        self._fns["llama_backend_init"]()
+        self._loaded = True
+
+    def _bind_all(self) -> None:
+        lib = self._lib
+        assert lib is not None
+        self._fns["llama_backend_init"] = _bind(lib, "llama_backend_init", None, [])
+        self._fns["llama_model_default_params"] = _bind(
+            lib, "llama_model_default_params", LlamaModelParams, [])
+        self._fns["llama_context_default_params"] = _bind(
+            lib, "llama_context_default_params", LlamaContextParams, [])
+        self._fns["llama_sampler_chain_default_params"] = _bind(
+            lib, "llama_sampler_chain_default_params", LlamaSamplerChainParams, [])
+        self._fns["llama_model_load_from_file"] = _bind(
+            lib, "llama_model_load_from_file", LLAMA_MODEL, [c_char_p, LlamaModelParams])
+        self._fns["llama_model_free"] = _bind(lib, "llama_model_free", None, [LLAMA_MODEL])
+        self._fns["llama_init_from_model"] = _bind(
+            lib, "llama_init_from_model", LLAMA_CONTEXT, [LLAMA_MODEL, LlamaContextParams])
+        self._fns["llama_free"] = _bind(lib, "llama_free", None, [LLAMA_CONTEXT])
+        self._fns["llama_model_get_vocab"] = _bind(
+            lib, "llama_model_get_vocab", LLAMA_VOCAB, [LLAMA_MODEL])
+        self._fns["llama_model_n_ctx_train"] = _bind(
+            lib, "llama_model_n_ctx_train", c_int32, [LLAMA_MODEL])
+        self._fns["llama_n_ctx"] = _bind(lib, "llama_n_ctx", c_uint32, [LLAMA_CONTEXT])
+        self._fns["llama_tokenize"] = _bind(
+            lib, "llama_tokenize", c_int32,
+            [LLAMA_VOCAB, c_char_p, c_int32, POINTER(c_int32), c_int32, c_bool, c_bool])
+        self._fns["llama_token_to_piece"] = _bind(
+            lib, "llama_token_to_piece", c_int32,
+            [LLAMA_VOCAB, c_int32, c_void_p, c_int32, c_int32, c_bool])
+        self._fns["llama_vocab_eos"] = _bind(lib, "llama_vocab_eos", c_int32, [LLAMA_VOCAB])
+        self._fns["llama_batch_init"] = _bind(
+            lib, "llama_batch_init", LlamaBatch, [c_int32, c_int32, c_int32])
+        self._fns["llama_batch_free"] = _bind(lib, "llama_batch_free", None, [LlamaBatch])
+        self._fns["llama_decode"] = _bind(
+            lib, "llama_decode", c_int32, [LLAMA_CONTEXT, LlamaBatch])
+        self._fns["llama_sampler_chain_init"] = _bind(
+            lib, "llama_sampler_chain_init", LLAMA_SAMPLER, [LlamaSamplerChainParams])
+        self._fns["llama_sampler_chain_add"] = _bind(
+            lib, "llama_sampler_chain_add", None, [LLAMA_SAMPLER, LLAMA_SAMPLER])
+        self._fns["llama_sampler_free"] = _bind(
+            lib, "llama_sampler_free", None, [LLAMA_SAMPLER])
+        self._fns["llama_sampler_init_top_k"] = _bind(
+            lib, "llama_sampler_init_top_k", LLAMA_SAMPLER, [c_int32])
+        self._fns["llama_sampler_init_top_p"] = _bind(
+            lib, "llama_sampler_init_top_p", LLAMA_SAMPLER, [c_float, ctypes.c_size_t])
+        self._fns["llama_sampler_init_temp"] = _bind(
+            lib, "llama_sampler_init_temp", LLAMA_SAMPLER, [c_float])
+        self._fns["llama_sampler_sample"] = _bind(
+            lib, "llama_sampler_sample", c_int32, [LLAMA_SAMPLER, LLAMA_CONTEXT, c_int32])
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None and self._ctx is not None
+
+    def load_model(self, model_path: str, *, n_ctx: int = 2048, n_threads: int = 0) -> None:
+        if not self._loaded:
+            self.load_library()
+        if self.is_loaded:
+            self.unload()
+        if not os.path.isfile(model_path):
+            raise EngineUnavailable(f"Model file not found: {model_path}")
+        mparams = self._fns["llama_model_default_params"]()
+        mparams.n_gpu_layers = 0  # CPU-only build: no GPU offload
+        mparams.use_mmap = True
+        model = self._fns["llama_model_load_from_file"](model_path.encode("utf-8"), mparams)
+        if not model:
+            raise EngineUnavailable(f"llama_model_load_from_file failed for {model_path}")
+        cparams = self._fns["llama_context_default_params"]()
+        train_ctx = self._fns["llama_model_n_ctx_train"](model)
+        cparams.n_ctx = max(512, min(n_ctx, train_ctx or n_ctx))
+        cparams.n_batch = 512
+        cparams.n_ubatch = 256
+        cparams.n_seq_max = 1
+        if n_threads > 0:
+            cparams.n_threads = n_threads
+            cparams.n_threads_batch = n_threads
+        ctx = self._fns["llama_init_from_model"](model, cparams)
+        if not ctx:
+            self._fns["llama_model_free"](model)
+            raise EngineUnavailable("llama_init_from_model failed")
+        self._model, self._ctx = model, ctx
+        self._vocab = self._fns["llama_model_get_vocab"](model)
+        self._eos_token = int(self._fns["llama_vocab_eos"](self._vocab))
+
+    def unload(self) -> None:
+        if self._ctx:
+            self._fns["llama_free"](self._ctx)
+            self._ctx = None
+        if self._model:
+            self._fns["llama_model_free"](self._model)
+            self._model = None
+        self._vocab = None
+        self._eos_token = None
+
+    # -- generation --------------------------------------------------------
+
+    def _tokenize(self, text: str) -> list[int]:
+        encoded = text.encode("utf-8")
+        capacity = max(64, len(encoded) * 2)
+        # Plain c_int32 array: arrays of *subclassed* ctypes types return
+        # raw bytes on indexing in CPython, plain ones return ints.
+        buf = (ctypes.c_int32 * capacity)()
+        needed = self._fns["llama_tokenize"](
+            self._vocab, encoded, len(encoded), buf, capacity, True, False)
+        if needed < 0:
+            capacity = -needed
+            buf = (ctypes.c_int32 * capacity)()
+            needed = self._fns["llama_tokenize"](
+                self._vocab, encoded, len(encoded), buf, capacity, True, False)
+            if needed < 0:
+                raise GenerationError("tokenize failed")
+        return [buf[i] for i in range(needed)]
+
+    def _decode_batch(self, tokens: list[int]) -> None:
+        """Run one llama_decode with a manually filled batch (seq 0)."""
+        n = len(tokens)
+        batch = self._fns["llama_batch_init"](n, 0, 1)
+        try:
+            seq_id = (c_int32 * 1)(0)
+            for i, tok in enumerate(tokens):
+                batch.token[i] = int(tok)
+                batch.pos[i] = i
+                batch.n_seq_id[i] = 1
+                batch.seq_id[i] = ctypes.cast(ctypes.byref(seq_id), POINTER(c_int32))
+                batch.logits[i] = c_int8(1 if i == n - 1 else 0)
+            batch.n_tokens = n
+            rc = self._fns["llama_decode"](self._ctx, batch)
+            if rc != 0:
+                raise GenerationError(f"llama_decode returned {rc}")
+        finally:
+            self._fns["llama_batch_free"](batch)
+
+    def _token_to_text(self, token: int) -> str:
+        buf = ctypes.create_string_buffer(256)
+        written = self._fns["llama_token_to_piece"](
+            self._vocab, int(token), buf, 256, 0, False)
+        if written < 0:
+            return ""
+        return buf.raw[:written].decode("utf-8", "replace")
+
+    def generate(
+        self,
+        prompt: str,
+        *,
+        max_tokens: int = 160,
+        temperature: float = 0.7,
+        top_p: float = 0.9,
+        top_k: int = 40,
+    ) -> str:
+        """Generate a completion locally. Raises GenerationError on failure."""
+        if not self.is_loaded:
+            raise EngineUnavailable("No model loaded")
+        tokens = self._tokenize(prompt)
+        if not tokens:
+            raise GenerationError("Empty prompt tokenization")
+        self._decode_batch(tokens)
+        sampler = self._fns["llama_sampler_chain_init"](
+            self._fns["llama_sampler_chain_default_params"]())
+        try:
+            if top_k and top_k > 0:
+                self._fns["llama_sampler_chain_add"](
+                    sampler, self._fns["llama_sampler_init_top_k"](top_k))
+            if top_p and top_p < 1.0:
+                self._fns["llama_sampler_chain_add"](
+                    sampler, self._fns["llama_sampler_init_top_p"](top_p, 1))
+            if temperature > 0:
+                self._fns["llama_sampler_chain_add"](
+                    sampler, self._fns["llama_sampler_init_temp"](temperature))
+            pieces: list[str] = []
+            for _ in range(max(1, max_tokens)):
+                token = int(self._fns["llama_sampler_sample"](sampler, self._ctx, -1))
+                if token == self._eos_token:
+                    break
+                pieces.append(self._token_to_text(token))
+                self._decode_batch([token])
+            return "".join(pieces).strip()
+        finally:
+            self._fns["llama_sampler_free"](sampler)
+
+    def health_check(self) -> bool:
+        """Smoke test used as an integrity check after a model download."""
+        try:
+            self.generate("Hello", max_tokens=4, temperature=0.0, top_p=1.0, top_k=1)
+            return True
+        except Exception:
+            return False
+
+
+# =====================================================================
+# model_catalog.py
+# =====================================================================
+
+"""Model catalog, device detection and downloading (stdlib only).
+
+Models are GGUF files fetched over HTTPS from Hugging Face. No message
+content ever leaves the device: only the model file itself is downloaded.
+
+Integrity: the download is written to ``<file>.part`` and only promoted
+once its size matches the server's ``Content-Length`` (and the catalog
+size, when known). A user-supplied SHA-256 is verified when provided.
+Finally the plugin runs a ``health_check`` load + 4-token generation.
+"""
+
+
+import hashlib
+import os
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional
+
+# ---------------------------------------------------------------------------
+# Catalog entries. Sizes are approximate (quantisation dependent) and are
+# used only for free-space pre-checks and UI display; the real size is
+# verified from the HTTP response after download.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    id: str
+    name: str
+    repo: str
+    filename: str
+    approx_size_bytes: int
+    min_ram_mb: int
+    license: str
+    description: str
+    recommended_abis: tuple = ("arm64-v8a", "armeabi-v7a")
+    sha256: Optional[str] = None  # fill in from HF LFS metadata when known
+
+    @property
+    def url(self) -> str:
+        return f"https://huggingface.co/{self.repo}/resolve/main/{self.filename}"
+
+    @property
+    def source(self) -> str:
+        return f"https://huggingface.co/{self.repo}"
+
+
+CATALOG: List[ModelInfo] = [
+    ModelInfo(
+        id="qwen2.5-1.5b-q4km",
+        name="Qwen2.5 1.5B Instruct (Q4_K_M)",
+        repo="bartowski/Qwen2.5-1.5B-Instruct-GGUF",
+        filename="Qwen2.5-1.5B-Instruct-Q4_K_M.gguf",
+        approx_size_bytes=1_012_797_952,
+        min_ram_mb=2048,
+        license="Apache-2.0",
+        description="Lightweight multilingual model, good Russian support. "
+                    "Best for devices with 2-4 GB of RAM.",
+    ),
+    ModelInfo(
+        id="qwen2.5-3b-q4km",
+        name="Qwen2.5 3B Instruct (Q4_K_M)",
+        repo="bartowski/Qwen2.5-3B-Instruct-GGUF",
+        filename="Qwen2.5-3B-Instruct-Q4_K_M.gguf",
+        approx_size_bytes=1_932_000_000,
+        min_ram_mb=4096,
+        license="Apache-2.0",
+        description="Better quality replies. Needs at least 4 GB of RAM.",
+    ),
+    ModelInfo(
+        id="qwen2.5-7b-q4km",
+        name="Qwen2.5 7B Instruct (Q4_K_M)",
+        repo="bartowski/Qwen2.5-7B-Instruct-GGUF",
+        filename="Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        approx_size_bytes=4_681_000_000,
+        min_ram_mb=8192,
+        license="Apache-2.0",
+        description="Highest quality. Only for devices with 8 GB+ of RAM; "
+                    "generation will be slow on many phones.",
+    ),
+    ModelInfo(
+        id="llama-3.2-1b-q4km",
+        name="Llama 3.2 1B Instruct (Q4_K_M)",
+        repo="bartowski/Llama-3.2-1B-Instruct-GGUF",
+        filename="Llama-3.2-1B-Instruct-Q4_K_M.gguf",
+        approx_size_bytes=799_897_856,
+        min_ram_mb=2048,
+        license="Llama Community License",
+        description="Small English-centric model. Weaker in Russian than Qwen.",
+    ),
+]
+
+CATALOG_BY_ID: Dict[str, ModelInfo] = {m.id: m for m in CATALOG}
+
+
+# ---------------------------------------------------------------------------
+# Device detection (pure helpers, injectable for tests)
+# ---------------------------------------------------------------------------
+
+_ABI_MAP = {
+    "aarch64": "arm64-v8a",
+    "arm64": "arm64-v8a",
+    "armv7l": "armeabi-v7a",
+    "armv7-a": "armeabi-v7a",
+    "x86_64": "x86_64",
+    "x86": "x86",
+}
+
+
+def abi_from_machine(machine: Optional[str]) -> str:
+    return _ABI_MAP.get((machine or "").strip().lower(), "unknown")
+
+
+def parse_meminfo(text: str) -> Optional[int]:
+    """Return total RAM in bytes from /proc/meminfo content, or None."""
+    for line in text.splitlines():
+        if line.startswith("MemTotal:"):
+            parts = line.split()
+            if len(parts) >= 2:
+                try:
+                    return int(parts[1]) * 1024  # values are in kB
+                except ValueError:
+                    return None
+    return None
+
+
+@dataclass
+class DeviceInfo:
+    abi: str
+    total_ram_bytes: Optional[int]
+    free_bytes: Optional[int]
+
+    @property
+    def ram_mb(self) -> Optional[int]:
+        return None if self.total_ram_bytes is None else self.total_ram_bytes // (1024 * 1024)
+
+    def fits(self, model: ModelInfo) -> bool:
+        if self.total_ram_bytes is not None and self.ram_mb < model.min_ram_mb:
+            return False
+        if self.free_bytes is not None and self.free_bytes < model.approx_size_bytes * 11 // 10:
+            return False
+        return True
+
+
+def detect_device(
+    *,
+    machine: Optional[str] = None,
+    meminfo_text: Optional[str] = None,
+    statvfs_path: Optional[str] = None,
+) -> DeviceInfo:
+    if machine is None:
+        try:
+            machine = os.uname().machine
+        except (AttributeError, OSError):
+            machine = None
+    if meminfo_text is None:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as fh:
+                meminfo_text = fh.read()
+        except OSError:
+            meminfo_text = ""
+    free_bytes = None
+    if statvfs_path is None:
+        statvfs_path = "/data/user/0/com.exteragram.messenger/files"
+    try:
+        st = os.statvfs(statvfs_path)
+        free_bytes = st.f_bavail * st.f_frsize
+    except OSError:
+        free_bytes = None
+    return DeviceInfo(
+        abi=abi_from_machine(machine),
+        total_ram_bytes=parse_meminfo(meminfo_text or ""),
+        free_bytes=free_bytes,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Downloading
+# ---------------------------------------------------------------------------
+
+
+class DownloadCancelled(Exception):
+    pass
+
+
+class DownloadError(RuntimeError):
+    pass
+
+
+ProgressCallback = Callable[[int, int], None]  # (bytes_done, total_bytes)
+
+
+def download_file(
+    url: str,
+    dest: str | os.PathLike[str],
+    *,
+    progress_cb: Optional[ProgressCallback] = None,
+    cancel: Optional[threading.Event] = None,
+    chunk_size: int = 1024 * 256,
+    opener: Callable = urllib.request.urlopen,
+    timeout: float = 60.0,
+) -> Path:
+    """Download *url* to *dest* via a ``.part`` file; verify size; rename.
+
+    Cancellation is checked between chunks; on cancel the ``.part`` file is
+    removed and :class:`DownloadCancelled` is raised.
+    """
+    dest = Path(dest)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_suffix(dest.suffix + ".part")
+
+    request = urllib.request.Request(url, headers={"User-Agent": "exteraGram-local-ai-assistant"})
+    try:
+        response = opener(request, timeout=timeout)
+    except urllib.error.URLError as exc:
+        raise DownloadError(f"Download failed: {exc}") from exc
+
+    try:
+        total = int(response.headers.get("Content-Length") or 0)
+    except (TypeError, ValueError):
+        total = 0
+
+    done = 0
+    try:
+        with response, part.open("wb") as fh:
+            while True:
+                if cancel is not None and cancel.is_set():
+                    part.unlink(missing_ok=True)
+                    raise DownloadCancelled("Download cancelled by user")
+                chunk = response.read(chunk_size)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                done += len(chunk)
+                if progress_cb is not None:
+                    progress_cb(done, total)
+    except urllib.error.URLError as exc:
+        part.unlink(missing_ok=True)
+        raise DownloadError(f"Download interrupted: {exc}") from exc
+
+    if total and done != total:
+        part.unlink(missing_ok=True)
+        raise DownloadError(f"Size mismatch: expected {total} bytes, got {done}")
+    os.replace(part, dest)
+    return dest
+
+
+def sha256_of(path: str | os.PathLike[str], *, chunk_size: int = 1024 * 1024) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        while True:
+            block = fh.read(chunk_size)
+            if not block:
+                break
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def verify_file(
+    path: str | os.PathLike[str],
+    *,
+    expected_size: Optional[int] = None,
+    expected_sha256: Optional[str] = None,
+) -> bool:
+    """Integrity check: existence, optional size, optional SHA-256."""
+    try:
+        st = Path(path).stat()
+    except OSError:
+        return False
+    if expected_size is not None and st.st_size != expected_size:
+        return False
+    if expected_sha256:
+        return sha256_of(path).lower() == expected_sha256.lower()
+    return True
+
+
+@dataclass
+class ModelManager:
+    """Tracks installed model files under a local directory."""
+
+    install_dir: str | os.PathLike[str]
+    selected_model_id: Optional[str] = None
+
+    def path_for(self, model: ModelInfo) -> Path:
+        return Path(self.install_dir) / model.filename
+
+    def is_installed(self, model: ModelInfo) -> bool:
+        return self.path_for(model).is_file()
+
+    def installed(self) -> List[ModelInfo]:
+        return [m for m in CATALOG if self.is_installed(m)]
+
+    def select(self, model_id: Optional[str]) -> None:
+        self.selected_model_id = model_id
+
+    def selected(self) -> Optional[ModelInfo]:
+        if self.selected_model_id:
+            return CATALOG_BY_ID.get(self.selected_model_id)
+        return None
+
+    def delete(self, model: ModelInfo) -> bool:
+        path = self.path_for(model)
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        if self.selected_model_id == model.id:
+            self.selected_model_id = None
+        return True
+
+
+# =====================================================================
+# history.py
+# =====================================================================
+
+"""Chat history: local ring cache + on-demand TL history fetch.
+
+The local cache is fed by ``TL_updateNewMessage`` hooks and is the primary
+source for reply context. Full history (used only for style analysis of
+chats the user explicitly selected) is fetched with
+``TL_messages_getHistory`` through the documented ``client_utils.send_request``
+helper. This module itself imports no SDK code: the ``TLRPC`` class is
+passed in by the plugin shell, which keeps the request builder testable.
+"""
+
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+MAX_DIALOGS = 20
+MAX_MESSAGES_PER_DIALOG = 200
+
+
+@dataclass
+class HistoryMessage:
+    dialog_id: int
+    message_id: int
+    sender_id: int
+    text: str
+    is_out: bool
+    date: int = 0
+
+
+class LocalChatCache:
+    """Bounded per-dialog ring of recent messages (in-memory, serialisable)."""
+
+    def __init__(self, max_dialogs: int = MAX_DIALOGS, max_per_dialog: int = MAX_MESSAGES_PER_DIALOG):
+        self._dialogs: "OrderedDict[int, List[HistoryMessage]]" = OrderedDict()
+        self._max_dialogs = max_dialogs
+        self._max_per_dialog = max_per_dialog
+
+    def add(self, message: HistoryMessage) -> None:
+        bucket = self._dialogs.setdefault(message.dialog_id, [])
+        if bucket and bucket[-1].message_id == message.message_id:
+            return  # duplicate delivery of the same update
+        bucket.append(message)
+        if len(bucket) > self._max_per_dialog:
+            del bucket[: len(bucket) - self._max_per_dialog]
+        self._dialogs.move_to_end(message.dialog_id)
+        while len(self._dialogs) > self._max_dialogs:
+            self._dialogs.popitem(last=False)
+
+    def recent(self, dialog_id: int, limit: int) -> List[HistoryMessage]:
+        bucket = self._dialogs.get(dialog_id, [])
+        return list(bucket[-max(0, limit):])
+
+    def outgoing_texts(self, dialog_id: int) -> List[str]:
+        return [m.text for m in self._dialogs.get(dialog_id, []) if m.is_out and m.text]
+
+    def user_already_replied(self, dialog_id: int, incoming_message_id: int) -> bool:
+        """True if an outgoing message exists after the incoming one."""
+        for m in self._dialogs.get(dialog_id, []):
+            if m.message_id == incoming_message_id:
+                continue
+            if m.is_out and m.date and m.message_id > incoming_message_id:
+                return True
+        return False
+
+    def to_dict(self) -> Dict[str, List[Dict]]:
+        return {
+            str(dialog_id): [
+                {
+                    "message_id": m.message_id,
+                    "sender_id": m.sender_id,
+                    "text": m.text,
+                    "is_out": m.is_out,
+                    "date": m.date,
+                }
+                for m in bucket
+            ]
+            for dialog_id, bucket in self._dialogs.items()
+        }
+
+    @classmethod
+    def from_dict(cls, data: Any) -> "LocalChatCache":
+        cache = cls()
+        if not isinstance(data, dict):
+            return cache
+        for dialog_key, bucket in data.items():
+            try:
+                dialog_id = int(dialog_key)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(bucket, list):
+                continue
+            for item in bucket:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    cache.add(HistoryMessage(
+                        dialog_id=dialog_id,
+                        message_id=int(item.get("message_id", 0)),
+                        sender_id=int(item.get("sender_id", 0)),
+                        text=str(item.get("text", "")),
+                        is_out=bool(item.get("is_out", False)),
+                        date=int(item.get("date", 0) or 0),
+                    ))
+                except (TypeError, ValueError):
+                    continue
+        return cache
+
+
+# ---------------------------------------------------------------------------
+# Peer / dialog helpers
+# ---------------------------------------------------------------------------
+
+
+def peer_to_dialog_id(peer: Any) -> Optional[int]:
+    """Convert a TL_peer* object (or raw id) to a dialog id.
+
+    Users: ``user_id``; chats: ``-chat_id``; channels: ``-100[channel_id]``.
+    """
+    if peer is None:
+        return None
+    if isinstance(peer, int):
+        return peer
+    cls_name = type(peer).__name__
+    if cls_name == "TL_peerUser":
+        return int(getattr(peer, "user_id", 0) or 0)
+    if cls_name == "TL_peerChat":
+        value = int(getattr(peer, "chat_id", 0) or 0)
+        return -value if value > 0 else value
+    if cls_name == "TL_peerChannel":
+        value = int(getattr(peer, "channel_id", 0) or 0)
+        return -(10**12 + value) if value > 0 else value
+    # Fallback: try common attribute names.
+    for attr, transform in (("user_id", lambda v: v), ("chat_id", lambda v: -v),
+                            ("channel_id", lambda v: -(10**12 + v))):
+        value = getattr(peer, attr, None)
+        if isinstance(value, int) and value:
+            return transform(value)
+    return None
+
+
+def build_input_peer(tl_rpc: Any, *, user_id: int, access_hash: int,
+                     chat_id: int = 0, channel_id: int = 0) -> Any:
+    """Build a TL_inputPeer* object from cached user/chat data."""
+    if channel_id:
+        return tl_rpc.TL_inputPeerChannel(channel_id=channel_id, access_hash=access_hash)
+    if chat_id:
+        return tl_rpc.TL_inputPeerChat(chat_id=chat_id)
+    return tl_rpc.TL_inputPeerUser(user_id=user_id, access_hash=access_hash)
+
+
+def build_get_history_request(
+    tl_rpc: Any,
+    *,
+    input_peer: Any,
+    limit: int = 50,
+    offset_id: int = 0,
+    offset_date: int = 0,
+) -> Any:
+    """Create a ``TL_messages_getHistory`` request (documented TL API)."""
+    request = tl_rpc.TL_messages_getHistory()
+    request.peer = input_peer
+    request.offset_id = offset_id
+    request.offset_date = offset_date
+    request.add_time = False
+    request.limit = max(1, min(100, limit))
+    request.max_id = 0
+    request.min_id = 0
+    request.hash = 0
+    return request
+
+
+def parse_history_response(response: Any, *, my_user_id: int) -> List[HistoryMessage]:
+    """Normalise a ``TL_messages_messages`` response into HistoryMessage list.
+
+    Returns messages in chronological order (oldest first). Unknown shapes
+    yield an empty list instead of raising — the caller then falls back to
+    the local cache.
+    """
+    raw = getattr(response, "messages", None)
+    if not isinstance(raw, (list, tuple)):
+        return []
+    parsed: List[HistoryMessage] = []
+    for item in raw:
+        text = getattr(item, "message", None)
+        if not isinstance(text, str) or not text:
+            continue  # media-only / service messages carry no text
+        message_id = int(getattr(item, "id", 0) or 0)
+        date = int(getattr(item, "date", 0) or 0)
+        is_out = bool(getattr(item, "out", False))
+        sender = getattr(item, "from_id", None)
+        sender_id = peer_to_dialog_id(sender) if sender is not None else 0
+        if is_out:
+            sender_id = my_user_id
+        parsed.append(HistoryMessage(
+            dialog_id=0,  # caller fills this in
+            message_id=message_id,
+            sender_id=sender_id,
+            text=text,
+            is_out=is_out,
+            date=date,
+        ))
+    parsed.sort(key=lambda m: (m.date, m.message_id))
+    return parsed
+
+
+def fetch_history(
+    *,
+    send_request_fn: Callable,
+    tl_rpc: Any,
+    input_peer: Any,
+    dialog_id: int,
+    my_user_id: int,
+    limit: int,
+    on_result: Callable[[List[HistoryMessage]], None],
+    account: Optional[int] = None,
+) -> None:
+    """Async history fetch; ``on_result`` receives chronological messages."""
+
+    def _callback(response: Any, error: Any) -> None:
+        if error is not None:
+            on_result([])
+            return
+        messages = parse_history_response(response, my_user_id=my_user_id)
+        for message in messages:
+            message.dialog_id = dialog_id
+        on_result(messages)
+
+    request = build_get_history_request(tl_rpc, input_peer=input_peer, limit=limit)
+    if account is None:
+        send_request_fn(request, _callback)
+    else:
+        send_request_fn(request, _callback, account=account)
+
+
+# =====================================================================
+# main.py
+# =====================================================================
+
+"""Local AI Assistant — exteraGram plugin (entry point).
+
+The account owner describes their communication style (questionnaire or a
+local analysis of chats they explicitly select). A small GGUF model runs
+entirely on-device through ``libllama.so`` (ctypes, see ``llama_engine.py``).
+Per contact the owner picks: disabled / drafts / auto-reply. Auto-reply is
+off by default, never answers sensitive or low-confidence messages, and
+never initiates new conversations.
+
+Only documented SDK APIs are used: ``BasePlugin`` lifecycle and update
+hooks, ``ui.settings`` controls, ``client_utils.send_text`` /
+``send_request`` / ``run_on_queue``, ``file_utils`` storage helpers and
+``ui.bulletin`` notifications. Message content is never written to logs.
+"""
+
+import os
+import sys
+import threading
+import time
+from typing import Any, Dict, List, Optional
+
+
+from base_plugin import BasePlugin, HookResult, MenuItemData, MenuItemType
+from ui.settings import Divider, EditText, Header, Input, Selector, Switch, Text
+from client_utils import PLUGINS_QUEUE, run_on_queue, send_request, send_text
+from file_utils import delete_file, ensure_dir_exists, get_plugins_dir
+from ui.bulletin import BulletinHelper
+
+
+# Telegram Java classes are imported lazily inside helper methods so the
+# module stays importable (and the plugin degrades gracefully) if a future
+# app build renames them. History fetch is then simply unavailable.
+try:  # pragma: no cover - device only
+    from org.telegram.tgnet import TLRPC  # type: ignore
+    from org.telegram.messenger import ContactsController, UserConfig  # type: ignore
+except Exception:  # pragma: no cover
+    TLRPC = None  # type: ignore
+    ContactsController = None  # type: ignore
+    UserConfig = None  # type: ignore
+
+_CONTEXT_OPTIONS = [4, 8, 12, 20]
+_COOLDOWN_OPTIONS = [10, 30, 60, 120]
+_HOURLY_OPTIONS = [5, 10, 20, 50]
+_MODE_ITEMS = ["Выключено", "Предлагать черновики", "Отвечать автоматически"]
+_MODE_BY_INDEX = [ContactMode.DISABLED, ContactMode.DRAFT, ContactMode.AUTO]
+_INDEX_BY_MODE = {mode: i for i, mode in enumerate(_MODE_BY_INDEX)}
+_TONES = ["friendly", "neutral", "formal", "playful", "laconic"]
+_LENGTHS = ["short", "medium", "long"]
+_EMOJI_LEVELS = ["none", "rare", "often"]
+_LANGUAGES = ["auto", "ru", "en", "any"]
+
+
+class LocalAiAssistantPlugin(BasePlugin):
+    """Local AI assistant: drafts and (per-contact opt-in) auto-replies."""
+
+    # ------------------------------------------------------------------
+    # Lifecycle
+    # ------------------------------------------------------------------
+
+    def on_plugin_load(self):
+        self._detector = SensitiveDetector()
+        self._dedup = DedupGuard()
+        self._limiter = RateLimiter()
+        self._cache = LocalChatCache()
+        self._engine: Optional[LlamaEngine] = None
+        self._download_cancel = threading.Event()
+        self._init_stores()
+
+        # Incoming messages arrive as TL_updateNewMessage updates.
+        self.add_hook("TL_updateNewMessage")
+
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.PROFILE_ACTION_MENU,
+                text="Настроить ИИ для контакта",
+                on_click=self._menu_contact_settings,
+                subtext="Режим: выключено / черновики / автоответ",
+                priority=10,
+            )
+        )
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="Проанализировать чат для стиля",
+                on_click=self._menu_analyze_chat,
+                subtext="Локальный анализ только этого чата",
+                priority=10,
+            )
+        )
+        self.add_menu_item(
+            MenuItemData(
+                menu_type=MenuItemType.CHAT_ACTION_MENU,
+                text="ИИ: режим этого чата",
+                on_click=self._menu_chat_settings,
+                subtext="Включить / выключить ИИ для чата",
+                priority=9,
+            )
+        )
+
+    def on_plugin_unload(self):
+        if self._engine is not None:
+            try:
+                self._engine.unload()
+            except Exception:
+                pass
+            self._engine = None
+        self._download_cancel.set()
+
+    def _init_stores(self):
+        try:
+            base = os.path.join(get_plugins_dir(), "local_ai_assistant")
+            ensure_dir_exists(base)
+            self._base_dir = base
+            self._contacts_store = JsonStore(os.path.join(base, "contacts.json"), {})
+            self._style_store = JsonStore(os.path.join(base, "style.json"), {})
+            self._drafts_store = JsonStore(os.path.join(base, "drafts.json"), [])
+            self._analysis_store = JsonStore(os.path.join(base, "analysis.json"), {})
+            self._model_manager = ModelManager(os.path.join(base, "models"))
+            self._model_manager.selected_model_id = self.get_setting("selected_model_id", None)
+        except Exception:
+            self.logger.exception("Failed to initialise local storage")
+            self._base_dir = None
+            self._contacts_store = None
+            self._style_store = None
+            self._drafts_store = None
+            self._analysis_store = None
+            self._model_manager = None
+
+    # ------------------------------------------------------------------
+    # Update hook: incoming messages
+    # ------------------------------------------------------------------
+
+    def on_update_hook(self, update_name: str, account: int, update: Any) -> HookResult:
+        result = HookResult()
+        if update_name != "TL_updateNewMessage":
+            return result
+        try:
+            message = getattr(update, "message", None)
+            if message is None:
+                return result
+            incoming = self._normalise_message(account, message)
+            if incoming is None:
+                return result
+            # Cache every text message (context + "already replied" checks).
+            self._cache.add(HistoryMessage(
+                dialog_id=incoming.dialog_id,
+                message_id=incoming.message_id,
+                sender_id=incoming.sender_id,
+                text=incoming.text,
+                is_out=incoming.is_out,
+                date=incoming.date,
+            ))
+            run_on_queue(
+                lambda: self._handle_incoming(account, incoming), PLUGINS_QUEUE
+            )
+        except Exception:
+            # Never break the client because of the assistant.
+            self.logger.exception("Failed to handle TL_updateNewMessage")
+        return result
+
+    def _normalise_message(self, account: int, message: Any) -> Optional[IncomingMessage]:
+        text = getattr(message, "message", None)
+        if not isinstance(text, str):
+            return None
+        peer = getattr(message, "from_id", None)
+        dialog_id = peer_to_dialog_id(peer)
+        if dialog_id is None:
+            return None
+        sender_id = dialog_id
+        cls_name = type(peer).__name__ if peer is not None else ""
+        is_group = cls_name in ("TL_peerChat", "TL_peerChannel")
+        return IncomingMessage(
+            account=account,
+            dialog_id=dialog_id,
+            message_id=int(getattr(message, "id", 0) or 0),
+            sender_id=sender_id,
+            text=text,
+            is_out=bool(getattr(message, "out", False)),
+            is_group=is_group,
+            is_media_only=getattr(message, "media", None) is not None,
+            date=int(getattr(message, "date", 0) or 0),
+        )
+
+    # ------------------------------------------------------------------
+    # Decision → generation → draft / send
+    # ------------------------------------------------------------------
+
+    def _global_settings(self) -> GlobalSettings:
+        engine = self._engine
+        return GlobalSettings(
+            enabled=bool(self.get_setting("enabled", True)),
+            paused=bool(self.get_setting("paused", False)),
+            allow_group_auto=bool(self.get_setting("allow_group_auto", False)),
+            context_size=_CONTEXT_OPTIONS[int(self.get_setting("context_size_idx", 1)) % len(_CONTEXT_OPTIONS)],
+            auto_cooldown_seconds=_COOLDOWN_OPTIONS[int(self.get_setting("cooldown_idx", 1)) % len(_COOLDOWN_OPTIONS)],
+            auto_max_per_hour=_HOURLY_OPTIONS[int(self.get_setting("hourly_idx", 2)) % len(_HOURLY_OPTIONS)],
+            engine_available=engine is not None and engine.is_loaded,
+            model_loaded=engine is not None and engine.is_loaded,
+        )
+
+    def _contact_mode(self, dialog_id: int) -> ContactMode:
+        if self._contacts_store is None:
+            return ContactMode.DISABLED
+        entry = self._contacts_store.get(str(dialog_id), None)
+        if isinstance(entry, dict):
+            return ContactMode.from_value(entry.get("mode"))
+        return ContactMode.DISABLED
+
+    def _handle_incoming(self, account: int, incoming: IncomingMessage) -> None:
+        try:
+            settings = self._global_settings()
+            already_replied = self._cache.user_already_replied(
+                incoming.dialog_id, incoming.message_id)
+            decision = decide(
+                incoming,
+                settings=settings,
+                contact_mode=self._contact_mode(incoming.dialog_id),
+                detector=self._detector,
+                dedup=self._dedup,
+                limiter=self._limiter,
+                user_already_replied=already_replied,
+            )
+            if not decision.should_generate:
+                return
+            context = self._cache.recent(incoming.dialog_id, settings.context_size)
+            if len(context) < 2 and TLRPC is not None:
+                # Not enough local context yet: try a short history fetch.
+                self._fetch_then_generate(account, incoming, decision)
+                return
+            self._generate_and_act(account, incoming, decision, context)
+        except Exception:
+            self.logger.exception("Assistant failed for incoming message")
+
+    def _generate_and_act(
+        self,
+        account: int,
+        incoming: IncomingMessage,
+        decision: Decision,
+        context: List[HistoryMessage],
+    ) -> None:
+        if self._engine is None or not self._engine.is_loaded:
+            # No engine: keep a manual draft placeholder so the user sees
+            # that something arrived, but never send anything automatically.
+            if decision.action == "auto_send":
+                self._save_draft(incoming, "", "engine_unavailable")
+                BulletinHelper.show_info(
+                    "ИИ: модель не загружена — сообщение сохранено как черновик.")
+            return
+        try:
+            prompt = self._build_prompt(incoming, context)
+            generated = self._engine.generate(prompt, max_tokens=200)
+        except Exception:
+            self.logger.exception("Local generation failed")
+            return
+        action = final_action(decision, generated, max_length=1200)
+        if action == "ignore":
+            return
+        text = self._apply_transparency_suffix(generated)
+        if action == "auto_send":
+            record_auto_send(self._limiter, incoming.dialog_id)
+            send_text(incoming.dialog_id, text, replyToMsg=incoming.message_id)
+            return
+        self._save_draft(incoming, text, decision.reason)
+        BulletinHelper.show_info(
+            f"ИИ: готов черновик для чата {incoming.dialog_id}. "
+            "Откройте настройки плагина, чтобы проверить его.")
+
+    def _build_prompt(self, incoming: IncomingMessage, context: List[HistoryMessage]) -> str:
+        profile = self._current_profile()
+        override = None
+        if self._contacts_store is not None:
+            entry = self._contacts_store.get(str(incoming.dialog_id), None)
+            if isinstance(entry, dict) and entry.get("custom_instructions"):
+                override = {"custom_instructions": entry["custom_instructions"],
+                            "tone": entry.get("tone", "")}
+        system = build_system_prompt(
+            profile,
+            contact_override=override,
+            context_size=self._global_settings().context_size,
+            language_hint=self.get_setting("style_language", "auto"),
+        )
+        history = []
+        for item in context:
+            if item.message_id == incoming.message_id:
+                continue
+            history.append(("owner" if item.is_out else "contact", item.text))
+        return build_user_prompt(system, history, incoming.text)
+
+    def _apply_transparency_suffix(self, text: str) -> str:
+        if bool(self.get_setting("notify_contact", False)):
+            return text + "\n— отправлено с помощью ИИ-ассистента"
+        return text
+
+    # ------------------------------------------------------------------
+    # Drafts
+    # ------------------------------------------------------------------
+
+    def _save_draft(self, incoming: IncomingMessage, text: str, reason: str) -> None:
+        if self._drafts_store is None:
+            return
+        drafts = self._drafts_store.data()
+        if not isinstance(drafts, list):
+            drafts = []
+        drafts.append({
+            "id": f"{incoming.account}_{incoming.dialog_id}_{incoming.message_id}",
+            "account": incoming.account,
+            "dialog_id": incoming.dialog_id,
+            "message_id": incoming.message_id,
+            "text": text,
+            "reason": reason,
+            "created": int(time.time()),
+        })
+        self._drafts_store.save(drafts)
+
+    def _find_draft(self, draft_id: str) -> Optional[Dict]:
+        if self._drafts_store is None:
+            return None
+        drafts = self._drafts_store.data()
+        if isinstance(drafts, list):
+            for item in drafts:
+                if isinstance(item, dict) and item.get("id") == draft_id:
+                    return item
+        return None
+
+    def _remove_draft(self, draft_id: str) -> None:
+        if self._drafts_store is None:
+            return
+        drafts = self._drafts_store.data()
+        if isinstance(drafts, list):
+            self._drafts_store.save([d for d in drafts if not (isinstance(d, dict) and d.get("id") == draft_id)])
+
+    def _drafts_page(self) -> List[Any]:
+        items: List[Any] = [Header(text="Черновики")]
+        if self._drafts_store is None:
+            return items + [Text(text="Хранилище недоступно")]
+        drafts = self._drafts_store.data()
+        if not isinstance(drafts, list) or not drafts:
+            return items + [Text(text="Черновиков пока нет")]
+        items.append(Text(text=f"Всего черновиков: {len(drafts)}"))
+        for draft in reversed(drafts):
+            if not isinstance(draft, dict):
+                continue
+            draft_id = str(draft.get("id", ""))
+            preview = (draft.get("text") or "— без текста —")[:80]
+            items.append(Text(
+                text=f"Чат {draft.get('dialog_id')} · {preview}",
+                subtext=f"Причина: {draft.get('reason', '')}",
+                create_sub_fragment=self._draft_page_factory(draft_id),
+            ))
+        return items
+
+    def _draft_page_factory(self, draft_id: str):
+        def _create() -> List[Any]:
+            draft = self._find_draft(draft_id)
+            if draft is None:
+                return [Header(text="Черновик"), Text(text="Черновик не найден")]
+            return [
+                Header(text=f"Черновик для чата {draft.get('dialog_id')}"),
+                Text(text=f"Ответ на сообщение №{draft.get('message_id')}"),
+                Text(text=f"Причина: {draft.get('reason', '')}"),
+                EditText(
+                    key=f"draft_text_{draft_id}",
+                    hint="Текст черновика (можно редактировать)",
+                    default=draft.get("text", ""),
+                    multiline=True,
+                    max_length=4000,
+                    on_change=lambda value: self._on_draft_edit(draft_id, value),
+                ),
+                Text(text="Отправить черновик", icon="msg_arrow_forward",
+                     on_click=lambda _ctx: self._send_draft(draft_id)),
+                Text(text="Отклонить черновик", icon="msg_error", red=True,
+                     on_click=lambda _ctx: self._discard_draft(draft_id)),
+            ]
+        return _create
+
+    def _on_draft_edit(self, draft_id: str, value: str) -> None:
+        draft = self._find_draft(draft_id)
+        if draft is not None:
+            draft["text"] = value
+            self._drafts_store.save(self._drafts_store.data())
+
+    def _send_draft(self, draft_id: str) -> None:
+        draft = self._find_draft(draft_id)
+        if draft is None:
+            return
+        text = self.get_setting(f"draft_text_{draft_id}", draft.get("text", ""))
+        if not text or not text.strip():
+            BulletinHelper.show_info("Черновик пустой — ничего не отправлено.")
+            return
+        try:
+            send_text(int(draft["dialog_id"]), text, replyToMsg=int(draft["message_id"]))
+            self._remove_draft(draft_id)
+            BulletinHelper.show_info("Черновик отправлен.")
+        except Exception:
+            self.logger.exception("Failed to send draft")
+            BulletinHelper.show_info("Не удалось отправить черновик.")
+
+    def _discard_draft(self, draft_id: str) -> None:
+        self._remove_draft(draft_id)
+        BulletinHelper.show_info("Черновик отклонён.")
+
+    # ------------------------------------------------------------------
+    # Menu entry points
+    # ------------------------------------------------------------------
+
+    def _menu_contact_settings(self, context: Dict[str, Any]) -> None:
+        user_id = context.get("userId") or context.get("user_id")
+        user = context.get("user")
+        if user_id is None and user is not None:
+            user_id = getattr(user, "id", None)
+        if not user_id:
+            BulletinHelper.show_info("Не удалось определить контакт.")
+            return
+        dialog_id = int(user_id)
+        if self._contacts_store is not None and self._contacts_store.get(str(dialog_id)) is None:
+            self._contacts_store.set(str(dialog_id), {"mode": ContactMode.DISABLED.value})
+        BulletinHelper.show_info(
+            f"Контакт {dialog_id}: режим «{self._contact_mode(dialog_id).value}». "
+            "Изменить режим можно в настройках плагина → Контакты.")
+
+    def _menu_chat_settings(self, context: Dict[str, Any]) -> None:
+        dialog_id = context.get("dialog_id")
+        if not dialog_id:
+            BulletinHelper.show_info("Не удалось определить чат.")
+            return
+        dialog_id = int(dialog_id)
+        if self._contacts_store is not None and self._contacts_store.get(str(dialog_id)) is None:
+            self._contacts_store.set(str(dialog_id), {"mode": ContactMode.DISABLED.value})
+        BulletinHelper.show_info(
+            f"Чат {dialog_id}: режим «{self._contact_mode(dialog_id).value}». "
+            "Изменить режим можно в настройках плагина → Контакты.")
+
+    def _menu_analyze_chat(self, context: Dict[str, Any]) -> None:
+        dialog_id = context.get("dialog_id")
+        if not dialog_id:
+            BulletinHelper.show_info("Не удалось определить чат.")
+            return
+        dialog_id = int(dialog_id)
+        run_on_queue(lambda: self._analyze_chat(dialog_id, context), PLUGINS_QUEUE)
+
+    def _analyze_chat(self, dialog_id: int, context: Dict[str, Any]) -> None:
+        if TLRPC is None:
+            BulletinHelper.show_info("Анализ недоступен: SDK-классы не загружены.")
+            return
+        input_peer = self._resolve_input_peer(dialog_id, context)
+        if input_peer is None:
+            BulletinHelper.show_info("Не удалось получить доступ к истории чата.")
+            return
+        my_id = self._my_user_id()
+        if not my_id:
+            BulletinHelper.show_info("Не удалось определить текущего пользователя.")
+            return
+        fetch_history(
+            send_request_fn=send_request,
+            tl_rpc=TLRPC,
+            input_peer=input_peer,
+            dialog_id=dialog_id,
+            my_user_id=my_id,
+            limit=200,
+            on_result=lambda messages: self._on_analysis_history(dialog_id, messages),
+        )
+
+    def _on_analysis_history(self, dialog_id: int, messages: List[HistoryMessage]) -> None:
+        outgoing = [m.text for m in messages if m.is_out and m.text]
+        if len(outgoing) < 5:
+            BulletinHelper.show_info(
+                f"В чате найдено всего {len(outgoing)} ваших сообщений — "
+                "для анализа нужно больше.")
+            return
+        report = analyze_messages(outgoing)
+        if self._analysis_store is not None:
+            self._analysis_store.set(str(dialog_id), report.to_dict())
+        BulletinHelper.show_info(
+            f"Анализ чата {dialog_id} завершён: {report.message_count} сообщений. "
+            "Предложенный стиль — в настройках плагина → Стиль.")
+
+    def _resolve_input_peer(self, dialog_id: int, context: Dict[str, Any]) -> Any:
+        if TLRPC is None or ContactsController is None:
+            return None
+        try:
+            if dialog_id > 0:  # user
+                user = ContactsController.getInstance(0).getUser(dialog_id)
+                if user is not None and getattr(user, "access_hash", 0):
+                    return build_input_peer(TLRPC, user_id=dialog_id,
+                                            access_hash=int(user.access_hash))
+            elif dialog_id < -(10 ** 12):  # channel
+                channel = ContactsController.getInstance(0).getChannel(-(dialog_id + 10 ** 12))
+                if channel is not None and getattr(channel, "access_hash", 0):
+                    return build_input_peer(TLRPC, channel_id=-(dialog_id + 10 ** 12),
+                                            access_hash=int(channel.access_hash))
+            else:  # chat
+                return build_input_peer(TLRPC, chat_id=-dialog_id)
+        except Exception:
+            self.logger.exception("Failed to resolve input peer")
+        return None
+
+    def _my_user_id(self) -> Optional[int]:
+        if UserConfig is None:
+            return None
+        try:
+            user = UserConfig.getInstance(0).getCurrentUser()
+            if user is not None:
+                return int(user.id)
+        except Exception:
+            self.logger.exception("Failed to get current user")
+        return None
+
+    def _fetch_then_generate(self, account: int, incoming: IncomingMessage, decision: Decision) -> None:
+        if TLRPC is None:
+            self._generate_and_act(account, incoming, decision, [])
+            return
+        input_peer = self._resolve_input_peer(incoming.dialog_id, {})
+        my_id = self._my_user_id()
+        if input_peer is None or not my_id:
+            self._generate_and_act(account, incoming, decision, [])
+            return
+        fetch_history(
+            send_request_fn=send_request,
+            tl_rpc=TLRPC,
+            input_peer=input_peer,
+            dialog_id=incoming.dialog_id,
+            my_user_id=my_id,
+            limit=self._global_settings().context_size,
+            on_result=lambda messages: self._generate_and_act(
+                account, incoming, decision, messages),
+        )
+
+    # ------------------------------------------------------------------
+    # Style
+    # ------------------------------------------------------------------
+
+    def _current_profile(self) -> StyleProfile:
+        data = {}
+        if self._style_store is not None:
+            data = self._style_store.data() or {}
+        return StyleProfile.from_dict(data)
+
+    def _save_profile(self, profile: StyleProfile) -> None:
+        if self._style_store is not None:
+            self._style_store.save(profile.to_dict())
+
+    def _style_page(self) -> List[Any]:
+        profile = self._current_profile()
+        items: List[Any] = [
+            Header(text="Стиль общения"),
+            Text(text="Анкета задаёт тон, длину, формальность, эмодзи и любимые выражения. "
+                      "ИИ не копирует ваши сообщения дословно."),
+            Selector(
+                key="style_tone", text="Тон",
+                items=_TONES,
+                default=_TONES.index(profile.tone) if profile.tone in _TONES else 0,
+                on_change=lambda idx: self._on_profile_field("tone", _TONES[idx]),
+            ),
+            Selector(
+                key="style_length", text="Длина сообщений",
+                items=_LENGTHS,
+                default=_LENGTHS.index(profile.length) if profile.length in _LENGTHS else 1,
+                on_change=lambda idx: self._on_profile_field("length", _LENGTHS[idx]),
+            ),
+            Selector(
+                key="style_formality", text="Формальность",
+                items=["неформально", "нейтрально", "официально"],
+                default=profile.formality,
+                on_change=lambda idx: self._on_profile_field("formality", idx),
+            ),
+            Selector(
+                key="style_emoji", text="Эмодзи",
+                items=_EMOJI_LEVELS,
+                default=_EMOJI_LEVELS.index(profile.emoji_level)
+                if profile.emoji_level in _EMOJI_LEVELS else 1,
+                on_change=lambda idx: self._on_profile_field("emoji_level", _EMOJI_LEVELS[idx]),
+            ),
+            Selector(
+                key="style_language", text="Язык ответов",
+                items=_LANGUAGES,
+                default=_LANGUAGES.index(profile.language)
+                if profile.language in _LANGUAGES else 0,
+                on_change=lambda idx: self._on_profile_field("language", _LANGUAGES[idx]),
+            ),
+            Input(
+                key="style_phrases", text="Любимые выражения (через запятую)",
+                default=", ".join(profile.favorite_phrases),
+                on_change=lambda value: self._on_profile_field(
+                    "favorite_phrases", [p.strip() for p in value.split(",") if p.strip()]),
+            ),
+            Input(
+                key="style_signature", text="Подпись / концовка",
+                default=profile.signature,
+                on_change=lambda value: self._on_profile_field("signature", value),
+            ),
+            EditText(
+                key="style_instructions", hint="Подробное описание вашего стиля…",
+                default=profile.custom_instructions, multiline=True, max_length=4000,
+                on_change=lambda value: self._on_profile_field("custom_instructions", value),
+            ),
+            Divider(text="Анализ выбранных чатов"),
+            Text(text="Анализ выполняется локально, только для чатов, которые вы "
+                      "выберете через меню чата: «Проанализировать чат для стиля»."),
+        ]
+        if self._analysis_store is not None:
+            reports = self._analysis_store.data()
+            if isinstance(reports, dict) and reports:
+                for dialog_id, report in list(reports.items())[-3:]:
+                    if not isinstance(report, dict):
+                        continue
+                    items.append(Text(
+                        text=f"Чат {dialog_id}: {report.get('message_count', 0)} сообщений, "
+                             f"~{report.get('avg_words', 0)} слов, "
+                             f"эмодзи {round(100 * report.get('emoji_rate', 0))}%",
+                        subtext="Предложение стиля можно применить ниже",
+                    ))
+                items.append(Text(
+                    text="Применить предложенный стиль (сохранит тон/длину/эмодзи из анализа)",
+                    on_click=lambda _ctx: self._apply_analysis_suggestion(),
+                ))
+        return items
+
+    def _on_profile_field(self, field_name: str, value: Any) -> None:
+        profile = self._current_profile()
+        setattr(profile, field_name, value)
+        self._save_profile(profile)
+
+    def _apply_analysis_suggestion(self) -> None:
+        if self._analysis_store is None:
+            return
+        reports = self._analysis_store.data()
+        if not isinstance(reports, dict) or not reports:
+            BulletinHelper.show_info("Сначала проанализируйте чат.")
+            return
+        latest = list(reports.values())[-1]
+        suggested = StyleProfile.from_dict(latest.get("suggested", {})) \
+            if isinstance(latest, dict) else None
+        if suggested is None:
+            return
+        self._save_profile(merge_profiles(self._current_profile(), suggested))
+        BulletinHelper.show_info("Предложенный стиль применён. Проверьте его в анкете.")
+
+    # ------------------------------------------------------------------
+    # Contacts
+    # ------------------------------------------------------------------
+
+    def _contacts_page(self) -> List[Any]:
+        items: List[Any] = [
+            Header(text="Контакты"),
+            Text(text="По умолчанию ИИ выключен для всех. Автоответ включается вручную "
+                      "только для конкретного контакта."),
+        ]
+        if self._contacts_store is None:
+            return items + [Text(text="Хранилище недоступно")]
+        entries = self._contacts_store.data()
+        if not isinstance(entries, dict) or not entries:
+            return items + [Text(text="Пока нет настроенных контактов. "
+                                      "Откройте профиль пользователя и выберите "
+                                      "«Настроить ИИ для контакта».")]
+        for dialog_id, entry in sorted(entries.items(), key=lambda kv: str(kv[0])):
+            if not isinstance(entry, dict):
+                continue
+            mode = ContactMode.from_value(entry.get("mode"))
+            items.append(Text(
+                text=f"Чат {dialog_id}",
+                subtext=f"Режим: {mode.value}" + (" · особые указания" if entry.get("custom_instructions") else ""),
+                create_sub_fragment=self._contact_page_factory(int(dialog_id)),
+            ))
+        return items
+
+    def _contact_page_factory(self, dialog_id: int):
+        def _create() -> List[Any]:
+            entry = {}
+            if self._contacts_store is not None:
+                stored = self._contacts_store.get(str(dialog_id), {})
+                if isinstance(stored, dict):
+                    entry = stored
+            mode = ContactMode.from_value(entry.get("mode"))
+            return [
+                Header(text=f"Чат {dialog_id}"),
+                Selector(
+                    key=f"contact_mode_{dialog_id}",
+                    text="Режим ИИ",
+                    items=_MODE_ITEMS,
+                    default=_INDEX_BY_MODE[mode],
+                    on_change=lambda idx, did=dialog_id: self._on_contact_mode(did, idx),
+                ),
+                Input(
+                    key=f"contact_override_{dialog_id}",
+                    text="Особые указания для этого контакта",
+                    default=entry.get("custom_instructions", ""),
+                    on_change=lambda value, did=dialog_id: self._on_contact_override(did, value),
+                ),
+                Text(
+                    text="Удалить настройки контакта (вернуть «Выключено»)",
+                    red=True,
+                    on_click=lambda _ctx, did=dialog_id: self._remove_contact(did),
+                ),
+            ]
+        return _create
+
+    def _on_contact_mode(self, dialog_id: int, index: int) -> None:
+        if self._contacts_store is None:
+            return
+        entry = self._contacts_store.get(str(dialog_id), {})
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["mode"] = _MODE_BY_INDEX[index].value
+        self._contacts_store.set(str(dialog_id), entry)
+        if index == _INDEX_BY_MODE[ContactMode.AUTO]:
+            BulletinHelper.show_info(
+                "⚠️ Автоответ включён для этого контакта: ИИ будет отправлять "
+                "сообщения автоматически. Автоответ можно быстро отключить "
+                "в «Пауза» или здесь же.")
+
+    def _on_contact_override(self, dialog_id: int, value: str) -> None:
+        if self._contacts_store is None:
+            return
+        entry = self._contacts_store.get(str(dialog_id), {})
+        if not isinstance(entry, dict):
+            entry = {}
+        entry["custom_instructions"] = value
+        self._contacts_store.set(str(dialog_id), entry)
+
+    def _remove_contact(self, dialog_id: int) -> None:
+        if self._contacts_store is not None:
+            data = self._contacts_store.data()
+            if isinstance(data, dict) and str(dialog_id) in data:
+                del data[str(dialog_id)]
+                self._contacts_store.save(data)
+        BulletinHelper.show_info("Настройки контакта удалены.")
+
+    # ------------------------------------------------------------------
+    # Models
+    # ------------------------------------------------------------------
+
+    def _resolve_native_lib_path(self) -> Optional[str]:
+        custom = self.get_setting("native_lib_path", "")
+        if custom and os.path.isfile(custom):
+            return custom
+        try:
+            from elyx import get_environment  # type: ignore
+            assets = get_environment().get("assets")
+            if assets is not None:
+                abi = detect_device().abi
+                for candidate in (f"libllama-{abi}.so", "libllama.so"):
+                    try:
+                        asset = assets[candidate]
+                        if asset is not None and asset.path_str and os.path.isfile(asset.path_str):
+                            return asset.path_str
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        abi = detect_device().abi
+        base = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "res")
+        for candidate in (f"libllama-{abi}.so", "libllama.so"):
+            path = os.path.normpath(os.path.join(base, candidate))
+            if os.path.isfile(path):
+                return path
+        return None
+
+    def _ensure_engine_loaded(self, model: ModelInfo) -> None:
+        if self._engine is None:
+            self._engine = LlamaEngine(lib_path=self._resolve_native_lib_path())
+        self._engine.load_library()
+        self._engine.load_model(str(self._model_manager.path_for(model)))
+
+    def _models_page(self) -> List[Any]:
+        items: List[Any] = [Header(text="Модель")]
+        device = detect_device()
+        items.append(Text(
+            text=f"Архитектура: {device.abi} · RAM: "
+                 f"{device.ram_mb if device.ram_mb is not None else '?'} МБ · "
+                 f"свободно: "
+                 f"{(device.free_bytes // (1024 * 1024)) if device.free_bytes is not None else '?'} МБ",
+        ))
+        status = self.get_setting("download_status", "")
+        if status:
+            items.append(Text(text=status))
+        if status.startswith("Загрузка"):
+            items.append(Text(text="Отменить загрузку", red=True,
+                               on_click=lambda _ctx: self._download_cancel.set()))
+        selected = self._model_manager.selected() if self._model_manager else None
+        if selected is not None:
+            items.append(Text(
+                text=f"Выбрана модель: {selected.name}",
+                subtext="Генерация выполняется локально, без внешних сервисов.",
+            ))
+        for model in CATALOG:
+            installed = bool(self._model_manager and self._model_manager.is_installed(model))
+            fits = device.fits(model)
+            state = "установлена" if installed else ("подойдёт" if fits else "не рекомендуется")
+            if selected is not None and selected.id == model.id:
+                state += " · выбрана"
+            items.append(Text(
+                text=f"{model.name}",
+                subtext=f"{model.approx_size_bytes // (1024 * 1024)} МБ · RAM от {model.min_ram_mb} МБ · "
+                        f"{model.license} · {state}",
+                create_sub_fragment=self._model_page_factory(model),
+            ))
+        items.append(Divider())
+        items.append(Text(
+            text="Удалить все скачанные модели",
+            red=True,
+            on_click=lambda _ctx: self._delete_all_models(),
+        ))
+        return items
+
+    def _model_page_factory(self, model: ModelInfo):
+        def _create() -> List[Any]:
+            installed = bool(self._model_manager and self._model_manager.is_installed(model))
+            rows: List[Any] = [
+                Header(text=model.name),
+                Text(text=f"Источник: {model.source}"),
+                Text(text=f"Лицензия: {model.license}"),
+                Text(text=f"Примерный размер: {model.approx_size_bytes // (1024 * 1024)} МБ, "
+                          f"минимум RAM: {model.min_ram_mb} МБ"),
+                Text(text=model.description),
+            ]
+            if installed:
+                rows.append(Text(
+                    text="Выбрать эту модель", icon="msg_arrow_forward",
+                    on_click=lambda _ctx, m=model: self._select_model(m),
+                ))
+                rows.append(Text(
+                    text="Проверить целостность (загрузка + тест)",
+                    on_click=lambda _ctx, m=model: self._verify_selected_model(m),
+                ))
+                rows.append(Text(
+                    text="Удалить модель", red=True,
+                    on_click=lambda _ctx, m=model: self._delete_model(m),
+                ))
+            else:
+                rows.append(Text(
+                    text="Скачать модель", icon="msg_arrow_forward",
+                    on_click=lambda _ctx, m=model: self._download_model(m),
+                ))
+            return rows
+        return _create
+
+    def _download_model(self, model: ModelInfo) -> None:
+        if self._model_manager is None:
+            return
+        self._download_cancel.clear()
+        run_on_queue(lambda: self._download_model_worker(model), PLUGINS_QUEUE)
+
+    def _download_model_worker(self, model: ModelInfo) -> None:
+        try:
+            dest = self._model_manager.path_for(model)
+            self.set_setting("download_status", f"Загрузка {model.name}…")
+
+            def _progress(done: int, total: int) -> None:
+                if total:
+                    self.set_setting(
+                        "download_status",
+                        f"Загрузка {model.name}: {done * 100 // total}%",
+                    )
+
+            download_file(model.url, dest, progress_cb=_progress, cancel=self._download_cancel)
+            if not verify_file(dest, expected_size=None, expected_sha256=model.sha256):
+                delete_file(str(dest))
+                self.set_setting("download_status", "Ошибка проверки файла модели.")
+                BulletinHelper.show_info("Загрузка завершена, но проверка файла не пройдена.")
+                return
+            self.set_setting("download_status", f"Скачано: {model.name}")
+            BulletinHelper.show_info(f"Модель {model.name} скачана. Выберите её в списке.")
+        except Exception as exc:
+            if exc.__class__.__name__ == "DownloadCancelled":
+                self.set_setting("download_status", "Загрузка отменена.")
+            else:
+                self.logger.exception("Model download failed")
+                self.set_setting("download_status", "Ошибка загрузки модели.")
+            BulletinHelper.show_info("Загрузка модели прервана.")
+
+    def _select_model(self, model: ModelInfo) -> None:
+        if self._model_manager is None:
+            return
+        self._model_manager.select(model.id)
+        self.set_setting("selected_model_id", model.id)
+        run_on_queue(lambda: self._load_engine_worker(model), PLUGINS_QUEUE)
+
+    def _load_engine_worker(self, model: ModelInfo) -> None:
+        try:
+            self._ensure_engine_loaded(model)
+            self.set_setting("engine_status", f"Модель загружена: {model.name}")
+            BulletinHelper.show_info("Модель загружена локально. Автоответы работают без интернета.")
+        except Exception:
+            self.logger.exception("Failed to load local model")
+            BulletinHelper.show_info(
+                "Не удалось загрузить модель. Проверьте libllama.so для вашей архитектуры.")
+
+    def _verify_selected_model(self, model: ModelInfo) -> None:
+        if self._model_manager is None:
+            return
+        run_on_queue(lambda: self._verify_worker(model), PLUGINS_QUEUE)
+
+    def _verify_worker(self, model: ModelInfo) -> None:
+        try:
+            if not verify_file(self._model_manager.path_for(model), expected_sha256=model.sha256):
+                BulletinHelper.show_info("Проверка файла не пройдена.")
+                return
+            self._ensure_engine_loaded(model)
+            ok = self._engine.health_check() if self._engine else False
+            BulletinHelper.show_info(
+                "Модель прошла проверку загрузки и генерации." if ok
+                else "Файл есть, но модель не прошла тест генерации.")
+        except Exception:
+            self.logger.exception("Model verification failed")
+            BulletinHelper.show_info("Проверка модели не пройдена.")
+
+    def _delete_model(self, model: ModelInfo) -> None:
+        if self._model_manager is None:
+            return
+        if self._model_manager.selected_model_id == model.id and self._engine is not None:
+            try:
+                self._engine.unload()
+            except Exception:
+                pass
+        if self._model_manager.delete(model):
+            self.set_setting("selected_model_id", self._model_manager.selected_model_id)
+            BulletinHelper.show_info(f"Модель {model.name} удалена.")
+        else:
+            BulletinHelper.show_info("Модель не найдена.")
+
+    def _delete_all_models(self) -> None:
+        if self._model_manager is None:
+            return
+        if self._engine is not None:
+            try:
+                self._engine.unload()
+            except Exception:
+                pass
+        for model in CATALOG:
+            self._model_manager.delete(model)
+        self.set_setting("selected_model_id", None)
+        BulletinHelper.show_info("Все скачанные модели удалены.")
+
+    # ------------------------------------------------------------------
+    # Data / privacy
+    # ------------------------------------------------------------------
+
+    def _data_page(self) -> List[Any]:
+        return [
+            Header(text="Данные и приватность"),
+            Text(text="Все настройки, стиль и черновики хранятся только на этом устройстве. "
+                      "Переписки и запросы во внешние ИИ-сервисы не отправляются, "
+                      "телеметрии нет."),
+            Text(text="Удалить профиль стиля", red=True,
+                 on_click=lambda _ctx: self._wipe("style")),
+            Text(text="Удалить настройки контактов", red=True,
+                 on_click=lambda _ctx: self._wipe("contacts")),
+            Text(text="Удалить черновики", red=True,
+                 on_click=lambda _ctx: self._wipe("drafts")),
+            Text(text="Удалить весь локальный кэш", red=True,
+                 on_click=lambda _ctx: self._wipe("all")),
+        ]
+
+    def _wipe(self, what: str) -> None:
+        stores = {
+            "style": self._style_store,
+            "contacts": self._contacts_store,
+            "drafts": self._drafts_store,
+        }
+        if what == "all":
+            for store in stores.values():
+                if store is not None:
+                    store.delete()
+            self._cache = LocalChatCache()
+            self._init_stores()
+            BulletinHelper.show_info("Все локальные данные плагина удалены.")
+            return
+        store = stores.get(what)
+        if store is not None and store.delete():
+            self._init_stores()
+        BulletinHelper.show_info("Данные удалены.")
+
+    # ------------------------------------------------------------------
+    # Main settings screen
+    # ------------------------------------------------------------------
+
+    def create_settings(self) -> List[Any]:
+        engine_status = self.get_setting("engine_status", "не загружена")
+        return [
+            Header(text="Локальный ИИ-ассистент"),
+            Text(
+                text="Автоответ выключен по умолчанию. Для каждого контакта выберите режим: "
+                     "«Выключено», «Предлагать черновики» или «Отвечать автоматически».",
+                subtext=f"Модель: {engine_status}",
+            ),
+            Switch(
+                key="enabled", text="Включить ИИ-ассистент", default=True,
+                on_change=lambda value: self.set_setting("enabled", value),
+            ),
+            Switch(
+                key="paused", text="⏸ Пауза ИИ (быстрое отключение)", default=False,
+                subtext="При паузе ИИ ничему не отвечает и не создаёт черновики.",
+                on_change=lambda value: self.set_setting("paused", value, reload_settings=True),
+            ),
+            Switch(
+                key="allow_group_auto", text="Разрешить автоответ в группах", default=False,
+                subtext="По умолчанию группы никогда не отвечают автоматически.",
+                on_change=lambda value: self.set_setting("allow_group_auto", value),
+            ),
+            Switch(
+                key="notify_contact", text="Сообщать собеседнику об ИИ", default=False,
+                subtext="Добавляет подпись «— отправлено с помощью ИИ-ассистента» к ответам.",
+                on_change=lambda value: self.set_setting("notify_contact", value),
+            ),
+            Selector(
+                key="context_size_idx", text="Число последних сообщений в контексте",
+                items=[str(v) for v in _CONTEXT_OPTIONS], default=1,
+                on_change=lambda idx: self.set_setting("context_size_idx", idx),
+            ),
+            Selector(
+                key="cooldown_idx", text="Пауза между автоответами (сек)",
+                items=[str(v) for v in _COOLDOWN_OPTIONS], default=1,
+                on_change=lambda idx: self.set_setting("cooldown_idx", idx),
+            ),
+            Selector(
+                key="hourly_idx", text="Максимум автоответов в час на контакт",
+                items=[str(v) for v in _HOURLY_OPTIONS], default=2,
+                on_change=lambda idx: self.set_setting("hourly_idx", idx),
+            ),
+            Divider(),
+            Text(text="Модели", icon="msg_list",
+                 create_sub_fragment=self._models_page),
+            Text(text="Стиль общения", icon="msg_text",
+                 create_sub_fragment=self._style_page),
+            Text(text="Контакты", icon="msg_list",
+                 create_sub_fragment=self._contacts_page),
+            Text(text="Черновики", icon="msg_text",
+                 create_sub_fragment=self._drafts_page),
+            Text(text="Данные и приватность", icon="msg_settings",
+                 create_sub_fragment=self._data_page),
+            Divider(),
+            Input(
+                key="native_lib_path", text="Путь к libllama.so (необязательно)",
+                default="", subtext="По умолчанию ищется в assets плагина.",
+                on_change=lambda value: self.set_setting("native_lib_path", value),
+            ),
+        ]
+
+
+
+# ---------------------------------------------------------------------------
+# Single-file plugin metadata (parsed statically by the loader via AST)
+# ---------------------------------------------------------------------------
+__id__ = "local_ai_assistant"
+__name__ = "Local AI Assistant"
+__description__ = (
+    "Local AI assistant: drafts replies in the account owner's style. "
+    "Models run entirely on-device (GGUF via libllama). Per-contact modes: "
+    "disabled, drafts only, or auto-reply. Auto-reply is off by default."
+)
+__author__ = "taipuha"
+__version__ = "1.0.0"
+__icon__ = "exteraPlugins/1"
+__app_version__ = ">=12.5.1"
+__sdk_version__ = ">=1.4.4.3"
+__category__ = ["integrations", "chats"]
+__requirements__ = []
