@@ -31,10 +31,37 @@ if "__file__" in globals():
         pass
 
 from base_plugin import BasePlugin, HookResult, MenuItemData, MenuItemType
-from ui.settings import Divider, EditText, Header, Input, Selector, Switch, Text
+from ui.settings import (
+    Custom,
+    Divider,
+    EditText,
+    Header,
+    Input,
+    Selector,
+    SimpleSettingFactory,
+    Switch,
+    Text,
+)
 from client_utils import PLUGINS_QUEUE, run_on_queue, send_request, send_text
 from file_utils import delete_file, ensure_dir_exists, get_plugins_dir
 from ui.bulletin import BulletinHelper
+
+# Android widgets for the download progress bar. Guarded so a future app
+# build that renames a class degrades to text-only progress instead of
+# failing to load the whole plugin.
+try:
+    from android.view import Gravity
+    from android.widget import LinearLayout, ProgressBar, TextView
+    from org.telegram.messenger import AndroidUtilities
+    from org.telegram.ui.Components import LayoutHelper
+    from android_utils import run_on_ui_thread
+
+    _HAS_PROGRESS_UI = True
+except Exception:  # pragma: no cover - device only
+    Gravity = LinearLayout = ProgressBar = TextView = None
+    AndroidUtilities = LayoutHelper = None
+    run_on_ui_thread = None
+    _HAS_PROGRESS_UI = False
 
 # Sibling modules: the Elyx importer loads this file as a package submodule
 # (ElyxPlugins.<id>.plugin.src.main), where plain `from assistant import ...`
@@ -174,6 +201,10 @@ class LocalAiAssistantPlugin(BasePlugin):
         self._loaded_model_id: Optional[str] = None
         self._engine_lock = threading.RLock()
         self._download_cancel = threading.Event()
+        # Live download progress, shared between worker threads and the
+        # progress-bar row on the UI thread.
+        self._download_progress = {"active": False, "done": 0, "total": 0, "label": ""}
+        self._progress_views: list = []
         self._init_stores()
 
         # Incoming messages arrive as TL_updateNewMessage updates.
@@ -957,6 +988,90 @@ class LocalAiAssistantPlugin(BasePlugin):
         self._engine.load_model(str(self._model_manager.path_for(model)))
         self._loaded_model_id = model.id
 
+    # ------------------------------------------------------------------
+    # Download progress bar (Custom settings row)
+    # ------------------------------------------------------------------
+
+    def _create_progress_view(self, context, list_view, current_account, class_guid, resources_provider):
+        """Build the row: a real ProgressBar plus a status label."""
+        layout = LinearLayout(context)
+        layout.setOrientation(LinearLayout.VERTICAL)
+        layout.setPadding(
+            AndroidUtilities.dp(20),
+            AndroidUtilities.dp(12),
+            AndroidUtilities.dp(20),
+            AndroidUtilities.dp(12),
+        )
+        bar = ProgressBar(context)
+        bar.setIndeterminate(False)
+        bar.setMax(100)
+        bar.setProgress(0)
+        layout.addView(bar, LayoutHelper.createLinear(-2, 12, Gravity.CENTER, 0, 4, 0, 4))
+        label = TextView(context)
+        label.setText("Загрузки нет")
+        layout.addView(label, LayoutHelper.createLinear(-2, -1, Gravity.LEFT, 0, 0, 0, 0))
+        return layout
+
+    def _bind_progress_view(self, view, item, divider, adapter, list_view):
+        """Register the created views and paint the current state once."""
+        try:
+            bar = view.getChildAt(0)
+            label = view.getChildAt(1)
+            if bar is not None and label is not None and (bar, label) not in self._progress_views:
+                self._progress_views.append((bar, label))
+        except Exception:
+            pass
+        self._apply_progress_ui()
+
+    def _report_download_progress(self, done: int, total: int, label: str) -> None:
+        """Worker-thread entry point: update state and repaint on UI thread."""
+        self._download_progress.update(active=True, done=done, total=total, label=label)
+        if run_on_ui_thread is not None:
+            run_on_ui_thread(self._apply_progress_ui)
+        # Text fallback for screens that cannot show the bar.
+        if total:
+            self.set_setting("download_status", f"{label}: {done * 100 // total}%")
+
+    def _finish_download_progress(self, label: str) -> None:
+        self._download_progress.update(active=False, label=label)
+        if run_on_ui_thread is not None:
+            run_on_ui_thread(self._apply_progress_ui)
+        self.set_setting("download_status", label)
+
+    def _apply_progress_ui(self) -> None:
+        """UI-thread only: push the shared state into every progress row."""
+        state = self._download_progress
+        total = state.get("total") or 0
+        if total:
+            pct = int(100 * state.get("done", 0) / total)
+        elif not state.get("active") and state.get("label"):
+            pct = 100  # finished / cancelled / error state
+        else:
+            pct = 0
+        done_mb = state.get("done", 0) // (1024 * 1024)
+        total_mb = total // (1024 * 1024) if total else 0
+        text = state.get("label") or "Загрузки нет"
+        if state.get("active") and total:
+            text = f"{text}: {pct}% · {done_mb} / {total_mb} МБ"
+        for bar, label in list(self._progress_views):
+            try:
+                bar.setProgress(pct)
+                label.setText(text)
+            except Exception:
+                pass
+
+    def _progress_row(self):
+        """A Custom row with the progress bar (None when UI widgets unavailable)."""
+        if not _HAS_PROGRESS_UI:
+            return None
+        factory = SimpleSettingFactory(
+            self._create_progress_view,
+            self._bind_progress_view,
+            is_clickable=False,
+            is_shadow=False,
+        )
+        return Custom(factory=factory.instance.java)
+
     def _models_page(self) -> List[Any]:
         items: List[Any] = [Header(text="Модель")]
         device = detect_device()
@@ -972,6 +1087,9 @@ class LocalAiAssistantPlugin(BasePlugin):
         if status.startswith("Загрузка"):
             items.append(Text(text="Отменить загрузку", red=True,
                                on_click=lambda _ctx: self._download_cancel.set()))
+        progress_row = self._progress_row()
+        if progress_row is not None:
+            items.append(progress_row)
         selected = self._model_manager.selected() if self._model_manager else None
         items.append(Text(
             text=f"Текущая модель: {selected.name if selected else 'не выбрана'}",
@@ -1063,34 +1181,31 @@ class LocalAiAssistantPlugin(BasePlugin):
         if self._model_manager is None:
             return
         self._download_cancel.clear()
+        BulletinHelper.show_info(f"Загрузка началась: {model.name}")
         run_on_queue(lambda: self._download_model_worker(model), PLUGINS_QUEUE)
 
     def _download_model_worker(self, model: ModelInfo) -> None:
         try:
             dest = self._model_manager.path_for(model)
-            self.set_setting("download_status", f"Загрузка {model.name}…")
+            self._report_download_progress(0, 0, f"Загрузка {model.name}")
 
             def _progress(done: int, total: int) -> None:
-                if total:
-                    self.set_setting(
-                        "download_status",
-                        f"Загрузка {model.name}: {done * 100 // total}%",
-                    )
+                self._report_download_progress(done, total, f"Загрузка {model.name}")
 
             download_file(model.url, dest, progress_cb=_progress, cancel=self._download_cancel)
             if not verify_file(dest, expected_size=None, expected_sha256=model.sha256):
                 delete_file(str(dest))
-                self.set_setting("download_status", "Ошибка проверки файла модели.")
+                self._finish_download_progress("Ошибка проверки файла модели.")
                 BulletinHelper.show_info("Загрузка завершена, но проверка файла не пройдена.")
                 return
-            self.set_setting("download_status", f"Скачано: {model.name}")
+            self._finish_download_progress(f"Скачано: {model.name}")
             BulletinHelper.show_info(f"Модель {model.name} скачана. Выберите её в списке.")
         except Exception as exc:
             if exc.__class__.__name__ == "DownloadCancelled":
-                self.set_setting("download_status", "Загрузка отменена.")
+                self._finish_download_progress("Загрузка отменена.")
             else:
                 self.logger.exception("Model download failed")
-                self.set_setting("download_status", "Ошибка загрузки модели.")
+                self._finish_download_progress("Ошибка загрузки модели.")
             BulletinHelper.show_info("Загрузка модели прервана.")
 
     def _select_model(self, model: ModelInfo) -> None:
@@ -1151,30 +1266,27 @@ class LocalAiAssistantPlugin(BasePlugin):
             BulletinHelper.show_info("Хранилище недоступно.")
             return
         self._download_cancel.clear()
+        BulletinHelper.show_info("Загрузка libllama началась.")
         run_on_queue(lambda: self._download_native_lib_worker(native_dir), PLUGINS_QUEUE)
 
     def _download_native_lib_worker(self, native_dir: str) -> None:
         try:
-            self.set_setting("download_status", "Загрузка libllama…")
+            self._report_download_progress(0, 0, "Загрузка libllama")
 
             def _progress(done: int, total: int) -> None:
-                if total:
-                    self.set_setting(
-                        "download_status",
-                        f"Загрузка libllama: {done * 100 // total}%",
-                    )
+                self._report_download_progress(done, total, "Загрузка libllama")
 
             download_native_lib(
                 native_dir, progress_cb=_progress, cancel=self._download_cancel)
-            self.set_setting("download_status", "Движок libllama скачан.")
+            self._finish_download_progress("Движок libllama скачан.")
             BulletinHelper.show_info(
                 "Движок libllama скачан. Теперь можно выбрать модель.")
         except Exception as exc:
             if exc.__class__.__name__ == "DownloadCancelled":
-                self.set_setting("download_status", "Загрузка движка отменена.")
+                self._finish_download_progress("Загрузка движка отменена.")
             else:
                 self.logger.exception("Native engine download failed")
-                self.set_setting("download_status", "Ошибка загрузки движка.")
+                self._finish_download_progress("Ошибка загрузки движка.")
             BulletinHelper.show_info("Загрузка движка прервана.")
 
     def _delete_native_lib_ui(self) -> None:
