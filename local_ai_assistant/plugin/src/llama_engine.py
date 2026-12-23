@@ -241,8 +241,9 @@ class LlamaEngine:
                     "from the plugin settings (Models section)."
                 )
             try:
+                global_mode = getattr(ctypes, "RTLD_GLOBAL", 0x100)
                 for lib in libs:
-                    ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                    ctypes.CDLL(str(lib), mode=global_mode)
                 return ctypes.CDLL(str(libs[-1]))
             except OSError:
                 pass

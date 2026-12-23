@@ -978,12 +978,27 @@ class LocalAiAssistantPlugin(BasePlugin):
         return None
 
     def _ensure_engine_loaded(self, model: ModelInfo) -> None:
-        """Load *model* into the engine (no-op if it is already loaded)."""
+        """Load *model* into the engine (no-op if it is already loaded).
+
+        The native library path is re-resolved on every call: the engine
+        may have been downloaded after the first (failed) attempt, and a
+        stale empty path must never be cached on the engine object.
+        """
         if self._engine is not None and self._engine.is_loaded \
                 and self._loaded_model_id == model.id:
             return
-        if self._engine is None:
-            self._engine = LlamaEngine(lib_path=self._resolve_native_source())
+        source = self._resolve_native_source()
+        if not source:
+            raise EngineUnavailable(
+                "libllama не найден. Скачайте движок: "
+                "Настройки → «Модель» → «Движок (libllama)» → «Скачать libllama.so»."
+            )
+        if self._engine is not None and self._engine.is_loaded:
+            try:
+                self._engine.unload()
+            except Exception:
+                pass
+        self._engine = LlamaEngine(lib_path=source)
         self._engine.load_library()
         self._engine.load_model(str(self._model_manager.path_for(model)))
         self._loaded_model_id = model.id
@@ -1218,13 +1233,15 @@ class LocalAiAssistantPlugin(BasePlugin):
     def _load_engine_worker(self, model: ModelInfo) -> None:
         try:
             self._ensure_engine_loaded(model)
-            self.set_setting("engine_status", f"Модель загружена: {model.name}")
+            self.set_setting("engine_status", f"загружена: {model.name}")
             BulletinHelper.show_info("Модель загружена локально. Автоответы работают без интернета.")
-        except Exception:
+        except Exception as exc:
             self.logger.exception("Failed to load local model")
-            BulletinHelper.show_info(
-                "Не удалось загрузить модель. Сначала скачайте libllama.so "
-                "в разделе «Модель» → «Движок (libllama)».")
+            # Show the concrete reason on the settings screens instead of
+            # a generic hint, so the user can tell what is missing.
+            reason = f"{exc.__class__.__name__}: {exc}"[:160]
+            self.set_setting("engine_status", f"ошибка: {reason}")
+            BulletinHelper.show_info(f"Не удалось загрузить модель: {reason}")
 
     def _verify_selected_model(self, model: ModelInfo) -> None:
         if self._model_manager is None:
@@ -1241,9 +1258,9 @@ class LocalAiAssistantPlugin(BasePlugin):
             BulletinHelper.show_info(
                 "Модель прошла проверку загрузки и генерации." if ok
                 else "Файл есть, но модель не прошла тест генерации.")
-        except Exception:
+        except Exception as exc:
             self.logger.exception("Model verification failed")
-            BulletinHelper.show_info("Проверка модели не пройдена.")
+            BulletinHelper.show_info(f"Проверка модели не пройдена: {exc}")
 
     def _delete_model(self, model: ModelInfo) -> None:
         if self._model_manager is None:
