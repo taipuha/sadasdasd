@@ -228,7 +228,10 @@ class LlamaEngine:
         resolve its ``DT_NEEDED`` entries; ``android_dlopen_ext`` with a
         custom dlpath is the fallback.
         """
-        from native_lib import find_native_libs
+        try:
+            from .native_lib import find_native_libs
+        except ImportError:  # pragma: no cover - non-Elyx loading path
+            from native_lib import find_native_libs
 
         if path and os.path.isdir(path):
             libs = find_native_libs(path)

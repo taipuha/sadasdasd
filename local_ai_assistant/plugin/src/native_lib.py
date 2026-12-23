@@ -21,7 +21,12 @@ import tarfile
 from pathlib import Path
 from typing import Callable, List, Optional, Tuple
 
-from model_catalog import DownloadError, download_file, sha256_of
+# Elyx loads this module as a package submodule, where flat imports fail;
+# relative imports are required there. Flat fallback for plain loading.
+try:
+    from .model_catalog import DownloadError, download_file, sha256_of
+except ImportError:  # pragma: no cover - non-Elyx loading path
+    from model_catalog import DownloadError, download_file, sha256_of
 
 LLAMA_TAG = "b9000"
 NATIVE_ASSET_NAME = f"llama-{LLAMA_TAG}-bin-android-arm64.tar.gz"
