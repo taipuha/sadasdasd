@@ -29,8 +29,9 @@ MODULE_ORDER = [
     "storage.py",
     "assistant.py",
     "style.py",
-    "llama_engine.py",
     "model_catalog.py",
+    "native_lib.py",
+    "llama_engine.py",
     "history.py",
     "main.py",
 ]

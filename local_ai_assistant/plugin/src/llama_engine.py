@@ -1,14 +1,16 @@
 """Local inference engine: ctypes binding to llama.cpp's C API.
 
-Pinned to llama.cpp release **b6583** (``include/llama.h`` from that tag).
-The struct layouts below were copied field-by-field from that header; do
-not use them against a different llama.cpp build without re-checking.
+Pinned to llama.cpp release **b9000** (``include/llama.h`` from that tag) —
+the first release shipping official Android builds, so the engine can be
+downloaded instead of built with the NDK (see ``native_lib.py``). The
+struct layouts below were copied field-by-field from that header; do not
+use them against a different llama.cpp build without re-checking.
 
 Why ctypes instead of a Python package? The exteraGram plugin PIP only
 installs pure-Python (``-none-any``) wheels, so ``llama-cpp-python`` (a
 native extension) can never be installed inside the app. The only honest
-local-inference path is a pre-built ``libllama.so`` shipped with the
-plugin and driven through ``ctypes`` (Chaquopy ships ctypes).
+local-inference path is a pre-built ``libllama.so`` driven through
+``ctypes`` (Chaquopy ships ctypes).
 
 Safety: if the library is missing, the ABI mismatches, or any required
 symbol is absent, :class:`EngineUnavailable` is raised and the plugin
@@ -37,7 +39,7 @@ try:
 except ImportError:  # pragma: no cover - ctypes is always present on CPython
     raise
 
-LLAMA_CPP_TAG = "b6583"
+LLAMA_CPP_TAG = "b9000"
 LLAMA_SO_NAME = "libllama.so"
 
 # ---------------------------------------------------------------------------
@@ -74,9 +76,12 @@ class LlamaModelParams(Structure):
         ("kv_overrides", c_void_p),
         ("vocab_only", c_bool),
         ("use_mmap", c_bool),
+        ("use_direct_io", c_bool),  # added in b9000
         ("use_mlock", c_bool),
         ("check_tensors", c_bool),
         ("use_extra_bufts", c_bool),
+        ("no_host", c_bool),  # added in b9000
+        ("no_alloc", c_bool),  # added in b9000
     ]
 
 
@@ -114,6 +119,9 @@ class LlamaContextParams(Structure):
         ("op_offload", c_bool),
         ("swa_full", c_bool),
         ("kv_unified", c_bool),
+        # Added in b9000: backend sampler chain config (unused by us).
+        ("samplers", c_void_p),
+        ("n_samplers", ctypes.c_size_t),
     ]
 
 
@@ -205,18 +213,79 @@ class LlamaEngine:
             return
         path = lib_path or self._lib_path
         if self._lib is None:
-            if not path or not os.path.isfile(path):
-                raise EngineUnavailable(
-                    f"libllama not found at {path!r}. Build it with native/build.sh "
-                    f"for this device ABI and place it in the plugin assets."
-                )
-            try:
-                self._lib = ctypes.CDLL(path)
-            except OSError as exc:
-                raise EngineUnavailable(f"Cannot load {path}: {exc}") from exc
+            self._lib = self._load_native(path)
         self._bind_all()
         self._fns["llama_backend_init"]()
         self._loaded = True
+
+    @staticmethod
+    def _load_native(path: Optional[str]) -> object:
+        """Load libllama from a directory of ``*.so`` files or a single file.
+
+        Official Android builds ship several shared libraries
+        (``libggml*.so`` plus ``libllama.so``). They must be loaded in
+        dependency order with ``RTLD_GLOBAL`` so that ``libllama.so`` can
+        resolve its ``DT_NEEDED`` entries; ``android_dlopen_ext`` with a
+        custom dlpath is the fallback.
+        """
+        from native_lib import find_native_libs
+
+        if path and os.path.isdir(path):
+            libs = find_native_libs(path)
+            if not libs or not any(p.name == LLAMA_SO_NAME for p in libs):
+                raise EngineUnavailable(
+                    f"No libllama.so found in {path!r}. Download the engine "
+                    "from the plugin settings (Models section)."
+                )
+            try:
+                for lib in libs:
+                    ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                return ctypes.CDLL(str(libs[-1]))
+            except OSError:
+                pass
+            handle = LlamaEngine._load_via_dlopen_ext(libs, path)
+            if handle is not None:
+                return handle
+            raise EngineUnavailable(
+                f"Cannot load native libraries from {path!r}."
+            )
+        if path and os.path.isfile(path):
+            try:
+                return ctypes.CDLL(path)
+            except OSError as exc:
+                raise EngineUnavailable(f"Cannot load {path}: {exc}") from exc
+        raise EngineUnavailable(
+            f"libllama not found at {path!r}. Download it from the plugin "
+            "settings (Models section) or build it with native/build.sh."
+        )
+
+    @staticmethod
+    def _load_via_dlopen_ext(libs, directory: str):
+        try:
+            libdl = ctypes.CDLL("libdl.so")
+        except OSError:
+            return None
+        fn = getattr(libdl, "android_dlopen_ext", None)
+        if fn is None:
+            return None
+        fn.restype = ctypes.c_int
+        fn.argtypes = [c_char_p, c_int, c_int, POINTER(c_void_p), c_char_p]
+        handle = c_void_p()
+        for lib in libs:
+            rc = fn(
+                str(lib).encode("utf-8"),
+                2,  # RTLD_NOW
+                0x100,  # RTLD_GLOBAL
+                ctypes.byref(handle),
+                str(directory).encode("utf-8"),
+            )
+            if rc != 0:
+                return None
+        # libllama is already loaded; dlopen by path returns its handle.
+        try:
+            return ctypes.CDLL(str(libs[-1]))
+        except OSError:
+            return None
 
     def _bind_all(self) -> None:
         lib = self._lib

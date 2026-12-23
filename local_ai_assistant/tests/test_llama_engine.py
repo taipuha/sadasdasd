@@ -35,9 +35,17 @@ def test_context_params_first_fields():
 def test_model_params_first_fields():
     assert [name for name, _ in LlamaModelParams._fields_][:3] == [
         "devices", "tensor_buft_overrides", "n_gpu_layers"]
-    assert LlamaModelParams._fields_[-5:] == [
-        ("vocab_only", c_bool), ("use_mmap", c_bool), ("use_mlock", c_bool),
-        ("check_tensors", c_bool), ("use_extra_bufts", c_bool)]
+    # b9000 added use_direct_io, no_host, no_alloc to the bool tail.
+    assert LlamaModelParams._fields_[-8:] == [
+        ("vocab_only", c_bool), ("use_mmap", c_bool), ("use_direct_io", c_bool),
+        ("use_mlock", c_bool), ("check_tensors", c_bool),
+        ("use_extra_bufts", c_bool), ("no_host", c_bool), ("no_alloc", c_bool)]
+
+
+def test_context_params_tail():
+    # b9000 appended samplers/n_samplers to llama_context_params.
+    assert LlamaContextParams._fields_[-2:] == [
+        ("samplers", c_void_p), ("n_samplers", ctypes.c_size_t)]
 
 
 def test_missing_library_raises():

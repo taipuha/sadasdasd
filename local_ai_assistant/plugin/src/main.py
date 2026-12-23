@@ -61,7 +61,7 @@ try:
         parse_history_response,
         peer_to_dialog_id,
     )
-    from .llama_engine import EngineUnavailable, GenerationError, LlamaEngine
+    from .llama_engine import LLAMA_CPP_TAG, EngineUnavailable, GenerationError, LlamaEngine
     from .model_catalog import (
         CATALOG,
         CATALOG_BY_ID,
@@ -71,6 +71,12 @@ try:
         download_file,
         resolve_effective_model_id,
         verify_file,
+    )
+    from .native_lib import (
+        delete_native_lib,
+        download_native_lib,
+        has_engine,
+        supports_download,
     )
     from .storage import JsonStore
     from .style import (
@@ -102,7 +108,7 @@ except ImportError:  # pragma: no cover - non-Elyx loading path
         parse_history_response,
         peer_to_dialog_id,
     )
-    from llama_engine import EngineUnavailable, GenerationError, LlamaEngine
+    from llama_engine import LLAMA_CPP_TAG, EngineUnavailable, GenerationError, LlamaEngine
     from model_catalog import (
         CATALOG,
         CATALOG_BY_ID,
@@ -112,6 +118,12 @@ except ImportError:  # pragma: no cover - non-Elyx loading path
         download_file,
         resolve_effective_model_id,
         verify_file,
+    )
+    from native_lib import (
+        delete_native_lib,
+        download_native_lib,
+        has_engine,
+        supports_download,
     )
     from storage import JsonStore
     from style import (
@@ -887,10 +899,24 @@ class LocalAiAssistantPlugin(BasePlugin):
     # Models
     # ------------------------------------------------------------------
 
-    def _resolve_native_lib_path(self) -> Optional[str]:
+    def _native_dir(self) -> Optional[str]:
+        """Where downloaded native libraries are stored."""
+        if not getattr(self, "_base_dir", None):
+            return None
+        return os.path.join(self._base_dir, "native")
+
+    def _resolve_native_source(self) -> Optional[str]:
+        """Return a directory or file the engine can load libllama from.
+
+        Order: custom path setting, downloaded engine (``native/``),
+        Elyx assets, filesystem fallback next to the code.
+        """
         custom = self.get_setting("native_lib_path", "")
-        if custom and os.path.isfile(custom):
+        if custom and (os.path.isfile(custom) or os.path.isdir(custom)):
             return custom
+        native_dir = self._native_dir()
+        if native_dir and has_engine(native_dir):
+            return native_dir
         try:
             from elyx import get_environment  # type: ignore
             assets = get_environment().get("assets")
@@ -926,7 +952,7 @@ class LocalAiAssistantPlugin(BasePlugin):
                 and self._loaded_model_id == model.id:
             return
         if self._engine is None:
-            self._engine = LlamaEngine(lib_path=self._resolve_native_lib_path())
+            self._engine = LlamaEngine(lib_path=self._resolve_native_source())
         self._engine.load_library()
         self._engine.load_model(str(self._model_manager.path_for(model)))
         self._loaded_model_id = model.id
@@ -953,6 +979,34 @@ class LocalAiAssistantPlugin(BasePlugin):
                     "Для отдельного контакта модель можно переопределить "
                     "в разделе «Контакты».",
         ))
+        # ---- Engine (libllama) -----------------------------------------
+        native_dir = self._native_dir()
+        engine_found = bool(native_dir and has_engine(native_dir))
+        items.append(Divider(text="Движок (libllama)"))
+        items.append(Text(
+            text=f"Движок: {'скачан' if engine_found else 'не скачан'} · "
+                 f"llama.cpp {LLAMA_CPP_TAG} · {device.abi}",
+            subtext="Без движка генерация невозможна. Скачивается официальный "
+                    "Android-релиз llama.cpp (~64 МБ) с проверкой SHA-256.",
+        ))
+        if engine_found:
+            items.append(Text(
+                text="Удалить движок (libllama)",
+                red=True,
+                on_click=lambda _ctx: self._delete_native_lib_ui(),
+            ))
+        elif supports_download(device.abi):
+            items.append(Text(
+                text="Скачать libllama.so",
+                icon="msg_arrow_forward",
+                on_click=lambda _ctx: self._download_native_lib_ui(),
+            ))
+        else:
+            items.append(Text(
+                text="Готовая сборка движка для этой архитектуры недоступна — "
+                     "соберите libllama.so через native/build.sh (Android NDK).",
+                red=True,
+            ))
         for model in CATALOG:
             installed = bool(self._model_manager and self._model_manager.is_installed(model))
             fits = device.fits(model)
@@ -1054,7 +1108,8 @@ class LocalAiAssistantPlugin(BasePlugin):
         except Exception:
             self.logger.exception("Failed to load local model")
             BulletinHelper.show_info(
-                "Не удалось загрузить модель. Проверьте libllama.so для вашей архитектуры.")
+                "Не удалось загрузить модель. Сначала скачайте libllama.so "
+                "в разделе «Модель» → «Движок (libllama)».")
 
     def _verify_selected_model(self, model: ModelInfo) -> None:
         if self._model_manager is None:
@@ -1089,6 +1144,54 @@ class LocalAiAssistantPlugin(BasePlugin):
             BulletinHelper.show_info(f"Модель {model.name} удалена.")
         else:
             BulletinHelper.show_info("Модель не найдена.")
+
+    def _download_native_lib_ui(self) -> None:
+        native_dir = self._native_dir()
+        if not native_dir:
+            BulletinHelper.show_info("Хранилище недоступно.")
+            return
+        self._download_cancel.clear()
+        run_on_queue(lambda: self._download_native_lib_worker(native_dir), PLUGINS_QUEUE)
+
+    def _download_native_lib_worker(self, native_dir: str) -> None:
+        try:
+            self.set_setting("download_status", "Загрузка libllama…")
+
+            def _progress(done: int, total: int) -> None:
+                if total:
+                    self.set_setting(
+                        "download_status",
+                        f"Загрузка libllama: {done * 100 // total}%",
+                    )
+
+            download_native_lib(
+                native_dir, progress_cb=_progress, cancel=self._download_cancel)
+            self.set_setting("download_status", "Движок libllama скачан.")
+            BulletinHelper.show_info(
+                "Движок libllama скачан. Теперь можно выбрать модель.")
+        except Exception as exc:
+            if exc.__class__.__name__ == "DownloadCancelled":
+                self.set_setting("download_status", "Загрузка движка отменена.")
+            else:
+                self.logger.exception("Native engine download failed")
+                self.set_setting("download_status", "Ошибка загрузки движка.")
+            BulletinHelper.show_info("Загрузка движка прервана.")
+
+    def _delete_native_lib_ui(self) -> None:
+        native_dir = self._native_dir()
+        if not native_dir:
+            return
+        if self._engine is not None:
+            try:
+                self._engine.unload()
+            except Exception:
+                pass
+            self._engine = None
+            self._loaded_model_id = None
+        if delete_native_lib(native_dir):
+            BulletinHelper.show_info("Движок libllama удалён.")
+        else:
+            BulletinHelper.show_info("Движок не найден.")
 
     def _delete_all_models(self) -> None:
         if self._model_manager is None:
